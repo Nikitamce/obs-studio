@@ -128,7 +128,7 @@ private:
 	void CheckAutoStop(qint64 elapsedMs, uint64_t totalBytes);
 
 	void LoadVideoPageFromConfig();
-	void ApplyVideoSettingsToConfig();
+	void ApplyVideoSettingsToConfig(QWidget *control);
 	void LoadGeneralPageFromConfig();
 	void RefreshRecordingsList();
 	void OpenSelectedRecording();
@@ -240,6 +240,7 @@ private:
 	QCheckBox *autoRemuxCheck = nullptr;
 
 	// Recordings page controls
+	uint64_t thumbnailGeneration = 0;
 	int recordingsFilterMode = 0; // 0 = Videos, 1 = Screenshots, 2 = All
 	QPushButton *filterVideosBtn = nullptr;
 	QPushButton *filterShotsBtn = nullptr;
