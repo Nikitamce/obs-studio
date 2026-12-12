@@ -6,6 +6,7 @@
 #include "BandicamRegionOverlay.hpp"
 
 #include <QApplication>
+#include <QCloseEvent>
 #include <QCursor>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -113,6 +114,10 @@ void BandicamRegionSelector::BeginSelection()
 	raise();
 	activateWindow();
 	setFocus();
+#ifdef _WIN32
+	if (HWND hwnd = reinterpret_cast<HWND>(winId()))
+		SetForegroundWindow(hwnd);
+#endif
 	update();
 }
 
@@ -316,6 +321,13 @@ void BandicamRegionSelector::keyPressEvent(QKeyEvent *event)
 		return;
 	}
 	QWidget::keyPressEvent(event);
+}
+
+void BandicamRegionSelector::closeEvent(QCloseEvent *event)
+{
+	event->ignore();
+	hide();
+	emit canceled();
 }
 
 // ============================================================================

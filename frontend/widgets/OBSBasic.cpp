@@ -1052,10 +1052,16 @@ void OBSBasic::OBSInit()
 
 	previewEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled");
 
-	if (!previewEnabled && !IsPreviewProgramMode()) {
-		QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, previewEnabled);
-	} else if (!previewEnabled && IsPreviewProgramMode()) {
-		QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, true);
+	const bool startInBandicamMode =
+		!config_has_user_value(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam") ||
+		config_get_bool(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam");
+	if (!startInBandicamMode) {
+		if (!previewEnabled && !IsPreviewProgramMode()) {
+			QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection,
+						  previewEnabled);
+		} else if (!previewEnabled && IsPreviewProgramMode()) {
+			QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, true);
+		}
 	}
 
 	disableSaving--;

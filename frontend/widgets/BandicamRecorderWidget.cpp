@@ -530,7 +530,11 @@ BandicamAudioMeter::BandicamAudioMeter(QWidget *parent) : QWidget(parent)
 	decayTimer = new QTimer(this);
 	decayTimer->setInterval(45);
 	connect(decayTimer, &QTimer::timeout, this, [this]() {
+		if (!isVisible())
+			return;
 		const float target = (mutedState || !configuredState) ? 0.0f : peakNormalized.load();
+		if (target <= 0.005f && displayLevel <= 0.005f)
+			return;
 		if (target >= displayLevel)
 			displayLevel = target;
 		else
@@ -645,13 +649,14 @@ BandicamRecorderWidget::BandicamRecorderWidget(OBSBasic *mainWindow, QWidget *pa
 	audioSyncTimer = new QTimer(this);
 	audioSyncTimer->setInterval(1200);
 	connect(audioSyncTimer, &QTimer::timeout, this, [this]() {
-		if (initialized && !shuttingDown) {
-			SyncAudioControls();
-			UpdateWebcamButtonState();
-			UpdateCursorButtonState();
-			if (!main->RecordingActive())
-				UpdateFooterStatus();
-		}
+		if (!initialized || shuttingDown || currentViewMode == ViewMode::Studio || !main->isVisible() ||
+		    main->isMinimized())
+			return;
+		SyncAudioControls();
+		UpdateWebcamButtonState();
+		UpdateCursorButtonState();
+		if (!main->RecordingActive())
+			UpdateFooterStatus();
 	});
 
 	toastTimer = new QTimer(this);
@@ -1054,11 +1059,23 @@ QWidget *BandicamRecorderWidget::BuildMainBody()
 	contentLay->setContentsMargins(14, 12, 14, 12);
 	contentLay->setSpacing(0);
 
+	auto wrapScrollable = [contentFrame](QWidget *inner) {
+		auto *scroll = new QScrollArea(contentFrame);
+		scroll->setWidgetResizable(true);
+		scroll->setFrameShape(QFrame::NoFrame);
+		scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+		scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+		scroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"
+						     "QScrollArea > QWidget > QWidget { background: transparent; }"));
+		scroll->setWidget(inner);
+		return scroll;
+	};
+
 	pageStack = new QStackedWidget(contentFrame);
-	pageStack->addWidget(BuildHomePage());
-	pageStack->addWidget(BuildVideoPage());
+	pageStack->addWidget(wrapScrollable(BuildHomePage()));
+	pageStack->addWidget(wrapScrollable(BuildVideoPage()));
 	pageStack->addWidget(BuildRecordingsPage());
-	pageStack->addWidget(BuildGeneralPage());
+	pageStack->addWidget(wrapScrollable(BuildGeneralPage()));
 	contentLay->addWidget(pageStack);
 
 	layout->addWidget(sidebar);
@@ -1411,6 +1428,8 @@ QWidget *BandicamRecorderWidget::BuildGeneralPage()
 				  QT_TO_UTF8(normalized));
 		config_save_safe(cfg, "tmp", nullptr);
 		outputFolderEdit->setText(normalized);
+		diskSpaceClock.invalidate();
+		recordingsDirty = true;
 		UpdateFooterStatus();
 		ShowToast(QStringLiteral("Папка сохранения обновлена"));
 	});
@@ -1719,9 +1738,8 @@ void BandicamRecorderWidget::SetViewMode(ViewMode mode, bool savePreference)
 
 		main->ui->canvasEditor->setVisible(showPreview);
 		main->ui->contextContainer->setVisible(showPreview);
-		if (showPreview && !main->previewEnabled) {
-			main->EnablePreviewDisplay(true);
-		}
+		main->previewEnabled = showPreview;
+		main->EnablePreviewDisplay(showPreview);
 
 		if (!main->isMaximized()) {
 			if (isMini) {
@@ -1766,8 +1784,8 @@ void BandicamRecorderWidget::TogglePreviewVisibility(bool visible)
 		}
 		main->ui->canvasEditor->setVisible(visible);
 		main->ui->contextContainer->setVisible(visible);
-		if (visible && !main->previewEnabled)
-			main->EnablePreviewDisplay(true);
+		main->previewEnabled = visible;
+		main->EnablePreviewDisplay(visible);
 		if (!main->isMaximized()) {
 			main->resize(std::max(main->width(), 960), visible ? std::max(main->height(), 820) : 560);
 		}
@@ -1799,7 +1817,8 @@ void BandicamRecorderWidget::ApplyWindowTitle()
 void BandicamRecorderWidget::SyncAudioControls()
 {
 	auto syncChannel = [this](uint32_t channel, QPushButton *btn, BandicamAudioMeter *meter,
-				  OBSWeakSource &attachedRef, const QString &label, IconKind iconOn, IconKind iconOff) {
+				  OBSWeakSource &attachedRef, int &lastState, const QString &label, IconKind iconOn,
+				  IconKind iconOff) {
 		OBSSourceAutoRelease source(obs_get_output_source(channel));
 		OBSSource currentAttached = OBSGetStrongRef(attachedRef);
 		if (source.Get() != currentAttached.Get()) {
@@ -1807,8 +1826,13 @@ void BandicamRecorderWidget::SyncAudioControls()
 			attachedRef = source ? OBSGetWeakRef(source.Get()) : nullptr;
 		}
 
+		const int newState = !source ? 0 : (obs_source_muted(source.Get()) ? 1 : 2);
+		if (newState == lastState)
+			return;
+		lastState = newState;
+
 		QSignalBlocker b(btn);
-		if (!source) {
+		if (newState == 0) {
 			btn->setChecked(false);
 			btn->setIcon(MakeVectorIcon(iconOff, QColor("#9ca3af")));
 			btn->setText(label);
@@ -1818,7 +1842,7 @@ void BandicamRecorderWidget::SyncAudioControls()
 			return;
 		}
 
-		const bool enabled = !obs_source_muted(source.Get());
+		const bool enabled = (newState == 2);
 		btn->setChecked(enabled);
 		btn->setIcon(MakeVectorIcon(enabled ? iconOn : iconOff, enabled ? QColor("#dcfce7") : QColor("#fca5a5")));
 		btn->setText(label);
@@ -1828,10 +1852,10 @@ void BandicamRecorderWidget::SyncAudioControls()
 		meter->SetMuted(!enabled);
 	};
 
-	syncChannel(kDesktopAudioChannel, sysAudioBtn, sysAudioMeter, attachedSysSource, QStringLiteral("Звук"),
-		    IconKind::Speaker, IconKind::SpeakerMuted);
-	syncChannel(kMicAudioChannel, micAudioBtn, micAudioMeter, attachedMicSource, QStringLiteral("Микр."),
-		    IconKind::Mic, IconKind::MicMuted);
+	syncChannel(kDesktopAudioChannel, sysAudioBtn, sysAudioMeter, attachedSysSource, lastSysAudioState,
+		    QStringLiteral("Звук"), IconKind::Speaker, IconKind::SpeakerMuted);
+	syncChannel(kMicAudioChannel, micAudioBtn, micAudioMeter, attachedMicSource, lastMicAudioState,
+		    QStringLiteral("Микр."), IconKind::Mic, IconKind::MicMuted);
 }
 
 void BandicamRecorderWidget::ToggleAudioChannel(uint32_t channel, const QString &friendlyName)
@@ -1950,8 +1974,14 @@ void BandicamRecorderWidget::ToggleWebcamOverlay()
 
 	const std::string name = UniqueSourceName("Веб-камера");
 
+	if (configuringDialogOpen)
+		return;
+	configuringDialogOpen = true;
+	const auto resetGuard = [this]() { configuringDialogOpen = false; };
+
 	OBSSourceAutoRelease source(obs_source_create(latestId, name.c_str(), nullptr, nullptr));
 	if (!source) {
+		resetGuard();
 		UpdateWebcamButtonState();
 		return;
 	}
@@ -1971,7 +2001,9 @@ void BandicamRecorderWidget::ToggleWebcamOverlay()
 	lay->addWidget(props, 1);
 	lay->addWidget(btns);
 
-	if (dlg.exec() != QDialog::Accepted) {
+	const int execResult = dlg.exec();
+	resetGuard();
+	if (execResult != QDialog::Accepted) {
 		obs_source_remove(source.Get());
 		UpdateWebcamButtonState();
 		return;
@@ -2102,12 +2134,17 @@ void BandicamRecorderWidget::StartRegionSelection()
 	ShowToast(QStringLiteral("Выбор прямоугольной области доступен в Windows"), true);
 	return;
 #endif
+	if (regionSelectionActive || configuringDialogOpen)
+		return;
+	regionSelectionActive = true;
 	if (!regionSelector) {
 		regionSelector = new BandicamRegionSelector(nullptr);
 		connect(regionSelector, &BandicamRegionSelector::regionSelected, this,
 			&BandicamRecorderWidget::ApplySelectedRegion);
 		connect(regionSelector, &BandicamRegionSelector::canceled, this, [this]() {
-			main->show();
+			regionSelectionActive = false;
+			main->showNormal();
+			main->raise();
 			main->activateWindow();
 			RefreshActiveSourceInfo();
 			if (regionFrame && showRegionFrame && currentCaptureMode == CaptureMode::Area)
@@ -2123,14 +2160,16 @@ void BandicamRecorderWidget::StartRegionSelection()
 		main->hide();
 
 	QTimer::singleShot(120, this, [this]() {
-		if (regionSelector)
+		if (regionSelector && regionSelectionActive)
 			regionSelector->BeginSelection();
 	});
 }
 
 void BandicamRecorderWidget::ApplySelectedRegion(const QRect &globalLogicalRect, QScreen *screen)
 {
-	main->show();
+	regionSelectionActive = false;
+	main->showNormal();
+	main->raise();
 	main->activateWindow();
 
 	if (!screen || !globalLogicalRect.isValid())
@@ -2242,6 +2281,11 @@ void BandicamRecorderWidget::ApplySelectedRegion(const QRect &globalLogicalRect,
 
 void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool replaceExisting)
 {
+	if (configuringDialogOpen)
+		return;
+	configuringDialogOpen = true;
+	const auto resetGuard = [this]() { configuringDialogOpen = false; };
+
 #ifdef _WIN32
 	const char *sourceId = nullptr;
 	const char *baseName = nullptr;
@@ -2262,17 +2306,21 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	}
 
 	if (!IsInputRegistered(sourceId)) {
+		resetGuard();
 		QMessageBox::warning(this, QStringLiteral("Источник недоступен"),
 				     QStringLiteral("Модуль захвата Windows не зарегистрировал выбранный тип источника."));
 		return;
 	}
 
 	const char *latestSourceId = obs_get_latest_input_type_id(sourceId);
-	if (!latestSourceId)
+	if (!latestSourceId) {
+		resetGuard();
 		return;
+	}
 
 	OBSScene scene = main->GetCurrentScene();
 	if (!scene) {
+		resetGuard();
 		QMessageBox::warning(this, QStringLiteral("Нет активной сцены"),
 				     QStringLiteral("Сначала создайте или выберите сцену OBS."));
 		return;
@@ -2293,8 +2341,10 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	if (!targetSource) {
 		const std::string sourceName = UniqueSourceName(baseName);
 		OBSSourceAutoRelease created(obs_source_create(latestSourceId, sourceName.c_str(), nullptr, nullptr));
-		if (!created)
+		if (!created) {
+			resetGuard();
 			return;
+		}
 		targetSource = created.Get();
 		createdNew = true;
 	}
@@ -2332,7 +2382,9 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	setupLayout->addWidget(properties, 1);
 	setupLayout->addWidget(setupButtons);
 
-	if (setupDialog.exec() != QDialog::Accepted) {
+	const int execResult = setupDialog.exec();
+	resetGuard();
+	if (execResult != QDialog::Accepted) {
 		obs_source_reset_settings(targetSource.Get(), originalSettings.Get());
 		if (createdNew)
 			obs_source_remove(targetSource.Get());
@@ -2380,6 +2432,7 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 #else
 	Q_UNUSED(mode);
 	Q_UNUSED(replaceExisting);
+	resetGuard();
 	main->ui->actionAddSource->trigger();
 #endif
 }
@@ -2598,8 +2651,11 @@ void BandicamRecorderWidget::OnRecordingStopped()
 
 	UpdateRecordingUi();
 	LoadVideoPageFromConfig();
-	if (pageStack->currentIndex() == 2)
+	diskSpaceClock.invalidate();
+	if (pageStack && pageStack->currentIndex() == 2 && currentViewMode == ViewMode::Bandicam)
 		RefreshRecordingsList();
+	else
+		recordingsDirty = true;
 
 	if (main->outputHandler && !main->outputHandler->lastRecordingPath.empty()) {
 		const QFileInfo fi(QString::fromUtf8(main->outputHandler->lastRecordingPath.c_str()));
@@ -2626,8 +2682,10 @@ void BandicamRecorderWidget::OnScreenshotSaved(const QString &path)
 {
 	const QFileInfo fi(path);
 	ShowToast(QStringLiteral("Скриншот: %1").arg(fi.fileName()));
-	if (pageStack && pageStack->currentIndex() == 2)
+	if (pageStack && pageStack->currentIndex() == 2 && currentViewMode == ViewMode::Bandicam)
 		RefreshRecordingsList();
+	else
+		recordingsDirty = true;
 }
 
 void BandicamRecorderWidget::UpdateRecordingUi()
@@ -2660,22 +2718,28 @@ void BandicamRecorderWidget::UpdateRecordingUi()
 		timerPillLabel->style()->polish(timerPillLabel);
 	}
 
-	recordBtn->setIcon(MakeVectorIcon(active ? IconKind::Stop : IconKind::Record, Qt::white));
-	recordBtn->setText(active ? QStringLiteral("СТОП") : QStringLiteral("REC"));
-	if (recordBtn->property("recording").toBool() != active) {
-		recordBtn->setProperty("recording", active);
-		recordBtn->style()->unpolish(recordBtn);
-		recordBtn->style()->polish(recordBtn);
+	const int stateCode = paused ? 2 : (active ? 1 : 0);
+	const bool canPause = active && main->isRecordingPausable;
+	if (stateCode != lastRecUiState || canPause != lastRecPausable) {
+		lastRecUiState = stateCode;
+		lastRecPausable = canPause;
+
+		recordBtn->setIcon(MakeVectorIcon(active ? IconKind::Stop : IconKind::Record, Qt::white));
+		recordBtn->setText(active ? QStringLiteral("СТОП") : QStringLiteral("REC"));
+		if (recordBtn->property("recording").toBool() != active) {
+			recordBtn->setProperty("recording", active);
+			recordBtn->style()->unpolish(recordBtn);
+			recordBtn->style()->polish(recordBtn);
+		}
+
+		pauseBtn->setVisible(canPause);
+		pauseBtn->setIcon(MakeVectorIcon(paused ? IconKind::Play : IconKind::Pause, QColor("#fde68a")));
+		pauseBtn->setText(paused ? QStringLiteral("Продолж.") : QStringLiteral("Пауза"));
+
+		studioRecordBtn->setIcon(MakeVectorIcon(active ? IconKind::Stop : IconKind::Record, Qt::white));
+		studioRecordBtn->setText(active ? QStringLiteral("СТОП") : QStringLiteral("REC"));
 	}
 
-	const bool canPause = active && main->isRecordingPausable;
-	pauseBtn->setVisible(canPause);
-	pauseBtn->setIcon(MakeVectorIcon(paused ? IconKind::Play : IconKind::Pause, QColor("#fde68a")));
-	pauseBtn->setText(paused ? QStringLiteral("Продолж.") : QStringLiteral("Пауза"));
-
-	// Sync Full Studio strip too
-	studioRecordBtn->setIcon(MakeVectorIcon(active ? IconKind::Stop : IconKind::Record, Qt::white));
-	studioRecordBtn->setText(active ? QStringLiteral("СТОП") : QStringLiteral("REC"));
 	studioStatusLabel->setText(paused   ? QStringLiteral("Пауза ") + pillText
 				   : active ? QStringLiteral("● Запись ") + pillText
 					    : QStringLiteral("Готов к записи"));
@@ -2885,7 +2949,9 @@ void BandicamRecorderWidget::RefreshRecordingsList()
 	if (!recordingsList || shuttingDown)
 		return;
 
-	const uint64_t generation = ++thumbnailGeneration;
+	++recordingsGeneration;
+	recordingsDirty = false;
+	const uint64_t gen = recordingsGeneration;
 	BandicamThumbnailPool().clear();
 	recordingsList->clear();
 	recOpenBtn->setEnabled(false);
@@ -2950,14 +3016,16 @@ void BandicamRecorderWidget::RefreshRecordingsList()
 		auto listGuard = std::make_shared<QPointer<QListWidget>>(recordingsList);
 		const QString filePath = info.absoluteFilePath();
 		BandicamThumbnailPool().start(
-			QRunnable::create([this, listGuard, filePath, isImg, generation]() {
+			QRunnable::create([this, listGuard, filePath, isImg, gen]() {
+				if (gen != recordingsGeneration)
+					return;
 				QImage thumb = LoadMediaThumbnail(filePath, isImg);
-				if (thumb.isNull())
+				if (thumb.isNull() || gen != recordingsGeneration)
 					return;
 				QMetaObject::invokeMethod(
 					this,
-					[this, listGuard, filePath, thumb, generation]() {
-						if (shuttingDown || generation != thumbnailGeneration || listGuard->isNull())
+					[this, listGuard, filePath, thumb, gen]() {
+						if (shuttingDown || gen != recordingsGeneration || listGuard->isNull())
 							return;
 						QListWidget *target = listGuard->data();
 						for (int row = 0; row < target->count(); ++row) {
@@ -3107,13 +3175,15 @@ void BandicamRecorderWidget::UpdateFooterStatus()
 	footerSpecLabel->setText(spec);
 
 	const QString dir = ResolveOutputDirectory();
-	QString freeStr;
-	if (!dir.isEmpty()) {
+	if (!dir.isEmpty() && (!diskSpaceClock.isValid() || diskSpaceClock.elapsed() >= 10000)) {
+		diskSpaceClock.start();
 		const uint64_t freeBytes = os_get_free_disk_space(QT_TO_UTF8(dir));
-		if (freeBytes > 0)
-			freeStr = QStringLiteral("Свободно: %1").arg(FormatBytesCompact(freeBytes));
+		cachedDiskSpaceText =
+			freeBytes > 0 ? QStringLiteral("Свободно: %1").arg(FormatBytesCompact(freeBytes)) : QString();
+	} else if (dir.isEmpty()) {
+		cachedDiskSpaceText.clear();
 	}
-	footerDiskLabel->setText(freeStr);
+	footerDiskLabel->setText(cachedDiskSpaceText);
 
 	if (homeSummaryLabel) {
 		homeSummaryLabel->setText(

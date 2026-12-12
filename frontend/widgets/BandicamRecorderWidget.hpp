@@ -146,6 +146,8 @@ private:
 	bool initialized = false;
 	bool shuttingDown = false;
 	bool syncingUi = false;
+	bool configuringDialogOpen = false;
+	bool regionSelectionActive = false;
 
 	ViewMode currentViewMode = ViewMode::Bandicam;
 	CaptureMode currentCaptureMode = CaptureMode::Screen;
@@ -170,7 +172,17 @@ private:
 	QPointer<QTimer> audioSyncTimer;
 	QPointer<QTimer> toastTimer;
 	QElapsedTimer recordingClock;
+	QElapsedTimer diskSpaceClock;
+	QString cachedDiskSpaceText;
 	qint64 recordingElapsedMs = 0;
+
+	// Cached UI states to avoid redundant repaints & icon allocations
+	int lastSysAudioState = -1; // -1 = unknown, 0 = unconfigured, 1 = muted, 2 = enabled
+	int lastMicAudioState = -1;
+	int lastRecUiState = -1; // -1 = unknown, 0 = idle, 1 = recording, 2 = paused
+	bool lastRecPausable = false;
+	std::atomic<uint64_t> recordingsGeneration{0};
+	bool recordingsDirty = true;
 
 	// Region overlay & frame
 	QPointer<BandicamRegionSelector> regionSelector;
@@ -240,7 +252,6 @@ private:
 	QCheckBox *autoRemuxCheck = nullptr;
 
 	// Recordings page controls
-	uint64_t thumbnailGeneration = 0;
 	int recordingsFilterMode = 0; // 0 = Videos, 1 = Screenshots, 2 = All
 	QPushButton *filterVideosBtn = nullptr;
 	QPushButton *filterShotsBtn = nullptr;
