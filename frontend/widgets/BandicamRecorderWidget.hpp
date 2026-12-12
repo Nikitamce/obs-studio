@@ -79,7 +79,7 @@ public:
 	bool IsPreviewVisibleInRecorder() const { return previewVisibleInRecorder; }
 
 	void SetViewMode(ViewMode mode, bool savePreference = true);
-	void ApplyWindowTitle();
+	void ApplyWindowTitle(bool forceStopped = false);
 	void RefreshAfterSettingsChanged();
 	void RefreshActiveSourceInfo();
 
@@ -123,11 +123,11 @@ private:
 	OBSSceneItem FindPrimaryCaptureItem(OBSScene *outScene = nullptr) const;
 	OBSSceneItem FindWebcamItem(OBSScene *outScene = nullptr) const;
 
-	void UpdateRecordingUi();
+	void UpdateRecordingUi(bool forceStopped = false);
 	void UpdateFooterStatus();
 	void CheckAutoStop(qint64 elapsedMs, uint64_t totalBytes);
 
-	void LoadVideoPageFromConfig();
+	void LoadVideoPageFromConfig(bool forceRecordingInactive = false);
 	void ApplyVideoSettingsToConfig(QWidget *control);
 	void LoadGeneralPageFromConfig();
 	void RefreshRecordingsList();

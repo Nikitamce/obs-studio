@@ -655,6 +655,8 @@ BandicamRecorderWidget::BandicamRecorderWidget(OBSBasic *mainWindow, QWidget *pa
 		SyncAudioControls();
 		UpdateWebcamButtonState();
 		UpdateCursorButtonState();
+		if (lastRecUiState != 0 && !main->RecordingActive())
+			UpdateRecordingUi();
 		if (!main->RecordingActive())
 			UpdateFooterStatus();
 	});
@@ -1793,7 +1795,7 @@ void BandicamRecorderWidget::TogglePreviewVisibility(bool visible)
 	SavePreferences();
 }
 
-void BandicamRecorderWidget::ApplyWindowTitle()
+void BandicamRecorderWidget::ApplyWindowTitle(bool forceStopped)
 {
 	if (!main)
 		return;
@@ -1803,7 +1805,7 @@ void BandicamRecorderWidget::ApplyWindowTitle()
 		return;
 	}
 
-	if (main->RecordingActive()) {
+	if (!forceStopped && main->RecordingActive()) {
 		const bool paused = main->isRecordingPausable && main->outputHandler &&
 				    main->outputHandler->fileOutput &&
 				    obs_output_paused(main->outputHandler->fileOutput);
@@ -2631,8 +2633,8 @@ void BandicamRecorderWidget::OnRecordingStarted()
 			main->showMinimized();
 	}
 
-	UpdateRecordingUi();
-	LoadVideoPageFromConfig();
+	UpdateRecordingUi(true);
+	LoadVideoPageFromConfig(true);
 }
 
 void BandicamRecorderWidget::OnRecordingStopped()
@@ -2649,8 +2651,8 @@ void BandicamRecorderWidget::OnRecordingStopped()
 		main->activateWindow();
 	}
 
-	UpdateRecordingUi();
-	LoadVideoPageFromConfig();
+	UpdateRecordingUi(true);
+	LoadVideoPageFromConfig(true);
 	diskSpaceClock.invalidate();
 	if (pageStack && pageStack->currentIndex() == 2 && currentViewMode == ViewMode::Bandicam)
 		RefreshRecordingsList();
@@ -2688,9 +2690,9 @@ void BandicamRecorderWidget::OnScreenshotSaved(const QString &path)
 		recordingsDirty = true;
 }
 
-void BandicamRecorderWidget::UpdateRecordingUi()
+void BandicamRecorderWidget::UpdateRecordingUi(bool forceStopped)
 {
-	const bool active = main->RecordingActive();
+	const bool active = !forceStopped && main->RecordingActive();
 	const bool paused = active && main->isRecordingPausable && main->outputHandler &&
 			    main->outputHandler->fileOutput && obs_output_paused(main->outputHandler->fileOutput);
 
@@ -2754,7 +2756,7 @@ void BandicamRecorderWidget::UpdateRecordingUi()
 			regionFrame->SetState(BandicamRegionFrame::State::Ready);
 	}
 
-	ApplyWindowTitle();
+	ApplyWindowTitle(forceStopped);
 
 	if (active && !paused)
 		CheckAutoStop(elapsedMs, totalBytes);
@@ -2781,7 +2783,7 @@ void BandicamRecorderWidget::CheckAutoStop(qint64 elapsedMs, uint64_t totalBytes
 	}
 }
 
-void BandicamRecorderWidget::LoadVideoPageFromConfig()
+void BandicamRecorderWidget::LoadVideoPageFromConfig(bool forceRecordingInactive)
 {
 	if (!main || !main->Config())
 		return;
@@ -2789,7 +2791,9 @@ void BandicamRecorderWidget::LoadVideoPageFromConfig()
 	syncingUi = true;
 	config_t *cfg = main->Config();
 
-	const bool active = main->Active();
+	const bool active = forceRecordingInactive
+				    ? (main->StreamingActive() || main->ReplayBufferActive() || main->VirtualCamActive())
+				    : main->Active();
 	const bool advanced = astrcmpi(config_get_string(cfg, "Output", "Mode"), "Advanced") == 0;
 	videoLockedBanner->setVisible(active || advanced);
 	videoLockedBanner->setText(active ? QStringLiteral("Остановите активные выходы, чтобы изменить настройки видео.")
