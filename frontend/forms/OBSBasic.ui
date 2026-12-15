@@ -54,6 +54,27 @@
      <number>0</number>
     </property>
     <item>
+     <widget class="QWidget" name="bandicamHost">
+      <layout class="QVBoxLayout" name="bandicamHostLayout">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+      </layout>
+     </widget>
+    </item>
+    <item>
      <widget class="QWidget" name="canvasEditor">
       <layout class="QHBoxLayout" name="previewLayout">
        <property name="spacing">
@@ -708,6 +729,7 @@
     </item>
    </layout>
   </widget>
+  
   <widget class="QMenuBar" name="menubar">
    <property name="geometry">
     <rect>

@@ -40,13 +40,17 @@
 #include <util/util.hpp>
 
 #include <QAccessible>
+#include <QByteArray>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QSystemTrayIcon>
+#include <QSize>
 
 #include <deque>
 
 extern volatile bool recording_paused;
 
+class BandicamRecorderWidget;
 class ColorSelect;
 class OBSAbout;
 class OBSBasicAdvAudio;
@@ -54,6 +58,7 @@ class OBSBasicFilters;
 class OBSBasicInteraction;
 class OBSBasicProperties;
 class OBSBasicSourceSelect;
+class QTimer;
 class OBSBasicTransform;
 class OBSLogViewer;
 class OBSMissingFiles;
@@ -262,9 +267,13 @@ private:
 	QScopedPointer<QThread> patronJsonThread;
 	std::string patronJson;
 
+	friend class BandicamRecorderWidget;
+
 	std::unique_ptr<Ui::OBSBasic> ui;
+	QPointer<BandicamRecorderWidget> bandicamWidget;
 
 	void OnEvent(enum obs_frontend_event event);
+	void ShowSettingsDialog(bool outputPage);
 
 	bool InitBasicConfigDefaults();
 	void InitBasicConfigDefaults2();
@@ -293,6 +302,8 @@ public slots:
 	void UpdateEditMenu();
 	void applicationShutdown() noexcept;
 	void toggleMixerLayout();
+	void SetupSimpleRecorderUi();
+	void SetSimpleRecorderMode(bool studioMode);
 
 public:
 	/* `undo_s` needs to be declared after `ui` to prevent an uninitialized
@@ -624,6 +635,7 @@ private slots:
 	void on_actionFullscreenInterface_triggered();
 	void on_actionRemux_triggered();
 	void on_action_Settings_triggered();
+	void on_action_RecordingSettings_triggered();
 	void on_actionShowMacPermissions_triggered();
 	void on_actionShowLogs_triggered();
 	void on_actionUploadCurrentLog_triggered();

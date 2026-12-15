@@ -18,14 +18,40 @@
 ******************************************************************************/
 
 #include "OBSBasic.hpp"
+
 #include "ui-config.h"
 
+#include "BandicamRecorderWidget.hpp"
 #include "ColorSelect.hpp"
 #include "OBSBasicControls.hpp"
 #include "OBSBasicStats.hpp"
 #include "plugin-manager/PluginManager.hpp"
 
 #include <obs-module.h>
+
+#include <QDesktopServices>
+#include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDockWidget>
+#include <QFileInfo>
+#include <QImage>
+#include <QPainter>
+#include <QPolygonF>
+#include <QIcon>
+#include <QListView>
+#include <QPixmap>
+#include <QThreadPool>
+#include <QRunnable>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QListWidget>
+#include <QPushButton>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#include <QMessageBox>
+#include <QTimer>
 
 #ifdef YOUTUBE_ENABLED
 #include <docks/YouTubeAppDock.hpp>
@@ -37,6 +63,7 @@
 #include <dialogs/OBSBasicInteraction.hpp>
 #include <dialogs/OBSBasicProperties.hpp>
 #include <dialogs/OBSBasicTransform.hpp>
+#include <properties-view.hpp>
 #include <models/SceneCollection.hpp>
 #include <settings/OBSBasicSettings.hpp>
 #include <utility/QuickTransition.hpp>
@@ -57,10 +84,13 @@
 #endif
 #include <qt-wrappers.hpp>
 
+#include <QAbstractItemView>
 #include <QActionGroup>
 #include <QThread>
 #include <QWidgetAction>
 
+#include <algorithm>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -68,6 +98,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include "Windows.h"
+#include <objbase.h>
+#include <ShObjIdl.h>
 #endif
 
 #include "moc_OBSBasic.cpp"
@@ -138,6 +170,7 @@ OBSBasic::OBSBasic(QWidget *parent) : OBSMainWindow(parent), undo_s(ui), ui(new 
 
 	ui->setupUi(this);
 	ui->previewDisabledWidget->setVisible(false);
+	SetupSimpleRecorderUi();
 
 	/* Set up streaming connections */
 	connect(
@@ -637,7 +670,7 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "UseAdvanced", false);
 	config_set_default_string(activeConfiguration, "SimpleOutput", "Preset", "veryfast");
 	config_set_default_string(activeConfiguration, "SimpleOutput", "NVENCPreset2", "p5");
-	config_set_default_string(activeConfiguration, "SimpleOutput", "RecQuality", "Stream");
+	config_set_default_string(activeConfiguration, "SimpleOutput", "RecQuality", "Small");
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "RecRB", false);
 	config_set_default_int(activeConfiguration, "SimpleOutput", "RecRBTime", 20);
 	config_set_default_int(activeConfiguration, "SimpleOutput", "RecRBSize", 512);
@@ -1019,10 +1052,16 @@ void OBSBasic::OBSInit()
 
 	previewEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled");
 
-	if (!previewEnabled && !IsPreviewProgramMode()) {
-		QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, previewEnabled);
-	} else if (!previewEnabled && IsPreviewProgramMode()) {
-		QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, true);
+	const bool startInBandicamMode =
+		!config_has_user_value(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam") ||
+		config_get_bool(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam");
+	if (!startInBandicamMode) {
+		if (!previewEnabled && !IsPreviewProgramMode()) {
+			QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection,
+						  previewEnabled);
+		} else if (!previewEnabled && IsPreviewProgramMode()) {
+			QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection, true);
+		}
 	}
 
 	disableSaving--;
@@ -1162,7 +1201,10 @@ void OBSBasic::OBSInit()
 		config_save_safe(App()->GetUserConfig(), "tmp", nullptr);
 	}
 
-	if (!first_run && !has_last_version && !Active()) {
+	const bool startInBandicam =
+		!config_has_user_value(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam") ||
+		config_get_bool(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam");
+	if (!first_run && !has_last_version && !Active() && !startInBandicam) {
 		QMetaObject::invokeMethod(this, &OBSBasic::on_autoConfigure_triggered, Qt::QueuedConnection);
 	}
 
@@ -1238,6 +1280,8 @@ void OBSBasic::OBSInit()
 	}
 
 	UpdatePreviewProgramIndicators();
+	if (bandicamWidget)
+		bandicamWidget->InitializeAfterOBSReady();
 	OnFirstLoad();
 
 	if (!hideWindowOnStart) {
@@ -1271,7 +1315,11 @@ void OBSBasic::OnFirstLoad()
 	}
 }
 
-OBSBasic::~OBSBasic() {}
+OBSBasic::~OBSBasic()
+{
+	if (bandicamWidget)
+		bandicamWidget->PrepareShutdown();
+}
 
 void OBSBasic::applicationShutdown() noexcept
 {
@@ -1573,8 +1621,12 @@ void OBSBasic::closeEvent(QCloseEvent *event)
 	}
 
 	if (isVisible()) {
+		const QByteArray geomToSave =
+			(bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState())
+				? bandicamWidget->SavedStudioGeometry()
+				: saveGeometry();
 		config_set_string(App()->GetUserConfig(), "BasicWindow", "geometry",
-				  saveGeometry().toBase64().constData());
+				  geomToSave.toBase64().constData());
 	}
 
 	if (!isReadyToClose()) {
@@ -1739,16 +1791,24 @@ config_t *OBSBasic::Config() const
 void OBSBasic::saveAll()
 {
 	if (isVisible()) {
+		const QByteArray geomToSave =
+			(bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState())
+				? bandicamWidget->SavedStudioGeometry()
+				: saveGeometry();
 		config_set_string(App()->GetUserConfig(), "BasicWindow", "geometry",
-				  saveGeometry().toBase64().constData());
+				  geomToSave.toBase64().constData());
 	}
 
 	std::call_once(saveOnceFlag, [this]() {
 		Auth::Save();
 		SaveProjectNow();
 
+		const QByteArray dockStateToSave =
+			(bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState())
+				? bandicamWidget->SavedStudioDockState()
+				: saveState();
 		config_set_string(App()->GetUserConfig(), "BasicWindow", "DockState",
-				  saveState().toBase64().constData());
+				  dockStateToSave.toBase64().constData());
 
 #ifdef BROWSER_AVAILABLE
 		if (cef) {
@@ -1890,6 +1950,9 @@ void OBSBasic::closeWindow()
 
 	disableSaving++;
 
+	if (bandicamWidget)
+		bandicamWidget->PrepareShutdown();
+
 	/* Clear all scene data (dialogs, widgets, widget sub-items, scenes,
 	 * sources, etc) so that all references are released before shutdown */
 	ClearSceneData();
@@ -1977,6 +2040,11 @@ void OBSBasic::UpdateEditMenu()
 
 void OBSBasic::UpdateTitleBar()
 {
+	if (bandicamWidget && !bandicamWidget->IsStudioMode()) {
+		bandicamWidget->ApplyWindowTitle();
+		return;
+	}
+
 	stringstream name;
 
 	const char *profile = config_get_string(App()->GetUserConfig(), "Basic", "Profile");
@@ -2098,4 +2166,22 @@ OBSPromptResult OBSBasic::PromptForName(const OBSPromptRequest &request, const O
 void OBSBasic::on_actionOpenPluginManager_triggered()
 {
 	App()->pluginManagerOpenDialog();
+}
+
+
+void OBSBasic::SetupSimpleRecorderUi()
+{
+	if (!ui || !ui->bandicamHost || !ui->bandicamHostLayout)
+		return;
+
+	bandicamWidget = new BandicamRecorderWidget(this, ui->bandicamHost);
+	ui->bandicamHostLayout->addWidget(bandicamWidget);
+}
+
+void OBSBasic::SetSimpleRecorderMode(bool studioMode)
+{
+	if (!bandicamWidget)
+		return;
+	bandicamWidget->SetViewMode(studioMode ? BandicamRecorderWidget::ViewMode::Studio
+					       : BandicamRecorderWidget::ViewMode::Bandicam);
 }
