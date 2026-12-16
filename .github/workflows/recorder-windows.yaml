@@ -1,0 +1,109 @@
+name: Recorder checks
+on:
+  push:
+    branches: [ui/bandicam-fluent-recorder]
+  pull_request:
+    branches: [ui/bandicam-fluent-recorder]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recorder-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Recorder packaging, video and area checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changed lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -z "$BASE" ]] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            BASE=HEAD^
+          fi
+          git diff --check "$BASE" HEAD
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg qt6-base-dev qt6-qpa-plugins
+      - name: Portable archive and media validation
+        run: python3 -B build-aux/recorder/test_recorder.py -v
+      - name: Exercise the region selector with virtual screens
+        run: |
+          cmake -S test/recorder-region -B build-region
+          cmake --build build-region --parallel
+          ctest --test-dir build-region --output-on-failure --no-tests=error
+      # OBS's formatters compare whole files, including pre-existing fork code.
+      # Keep the diagnostics without blocking tests on unrelated lines.
+      - uses: ./.github/actions/run-clang-format
+        id: clang
+        continue-on-error: true
+        with:
+          failCondition: error
+      - uses: ./.github/actions/run-gersemi
+        id: gersemi
+        continue-on-error: true
+        with:
+          failCondition: error
+      - name: Summarize advisory formatting checks
+        if: steps.clang.outcome == 'failure' || steps.gersemi.outcome == 'failure'
+        run: echo "::warning::Review full-file formatter diagnostics above. git diff --check remains required."
+
+  windows-build:
+    name: Portable Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Check VS 18 and add the pinned v143 ATL if needed
+        shell: pwsh
+        run: |
+          $tools = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$tools\vswhere.exe" -latest -products '*' -version '[18.0,19.0)' -property installationPath
+          if (-not $vs) { throw 'Visual Studio 18 is required' }
+          $header = "$vs\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h"
+          if (!(Test-Path $header)) {
+            $params = "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart --nocache"
+            $job = Start-Process "$tools\vs_installer.exe" -ArgumentList $params -Wait -PassThru
+            if ($job.ExitCode -notin 0, 3010) { throw "ATL installation failed: $($job.ExitCode)" }
+          }
+          if (!(Test-Path $header)) { throw 'MSVC 14.44 ATL was not found' }
+      - name: Build, run CTest, check EXE loading and package
+        shell: pwsh
+        run: |
+          python -B -u build-aux/recorder/build.py 2>&1 | Tee-Object -FilePath "recorder-build.log"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Keep build diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: recorder-diagnostics-${{ github.sha }}
+          path: |
+            recorder-build.log
+            build_x64/recorder-tests.xml
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Keep unsigned test build
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: recorder-x64-${{ github.sha }}
+          path: |
+            build_x64/recorder-artifacts/*.zip
+            build_x64/recorder-artifacts/*.zip.sha256
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
