@@ -2883,7 +2883,7 @@ void BandicamRecorderWidget::UpdateRecordingUi(bool forceStopped)
 
 void BandicamRecorderWidget::CheckAutoStop(qint64 elapsedMs, uint64_t totalBytes)
 {
-	if (!autoStopEnabled || autoStopTriggered || autoStopValue <= 0)
+	if (!recorderSession || !autoStopEnabled || autoStopTriggered || autoStopValue <= 0)
 		return;
 
 	bool reached = false;
