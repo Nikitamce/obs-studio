@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <QElapsedTimer>
+#include <QList>
 #include <QPoint>
 #include <QPointer>
 #include <QRect>
@@ -14,6 +14,11 @@
 
 class QPushButton;
 class QScreen;
+
+namespace BandicamRegionGeometry {
+// Maps screen-local edges, not the virtual desktop origin. Returns an empty rect on an invalid target.
+QRect ToPhysical(const QRect &globalLogicalRect, const QRect &screenGeometry, qreal dpr, const QSize &physicalSize);
+} // namespace BandicamRegionGeometry
 
 class BandicamRegionSelector : public QWidget {
 	Q_OBJECT
@@ -35,20 +40,22 @@ protected:
 	void mouseReleaseEvent(QMouseEvent *event) override;
 	void keyPressEvent(QKeyEvent *event) override;
 	void closeEvent(QCloseEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 
 private:
+	void ShowOnScreen(QScreen *display);
+	void CancelSelection();
 	void ApplyPresetSize(int width, int height);
 	void SelectFullCurrentScreen();
 	void FinalizeSelection(const QRect &localRect);
 	QRect CurrentSelectionRect() const;
-	QScreen *ScreenForLocalRect(const QRect &localRect) const;
 
-	QRect virtualGeometry;
+	QList<BandicamRegionSelector *> otherSelectors;
+	QPointer<QScreen> selectionScreen;
+	QMetaObject::Connection geometryChanged;
 	QPoint dragStart;
 	QPoint dragCurrent;
 	bool dragging = false;
-	bool hasSelection = false;
-	QRect lockedSelection;
 	QWidget *presetBar = nullptr;
 };
 
@@ -70,11 +77,13 @@ public:
 
 protected:
 	void paintEvent(QPaintEvent *event) override;
-	void showEvent(QShowEvent *event) override;
 
 private:
-	void UpdateGeometryForTarget();
-	void ExcludeFromCapture();
+	void UpdateFrame();
+	bool ExcludeFromCapture();
+
+	QPointer<QScreen> targetScreen;
+	QMetaObject::Connection geometryChanged;
 
 	static constexpr int kBorderThickness = 3;
 	static constexpr int kTopBannerHeight = 26;

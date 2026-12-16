@@ -10,6 +10,7 @@
 #include <QCursor>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
@@ -17,15 +18,70 @@
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScreen>
-#include <QShowEvent>
+#include <QWindow>
 
 #include <algorithm>
 #include <cmath>
 
 #ifdef _WIN32
+#include <utility/platform.hpp>
+#include <util/base.h>
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <Windows.h>
 #endif
+
+QRect BandicamRegionGeometry::ToPhysical(const QRect &globalLogicalRect, const QRect &screenGeometry, qreal dpr,
+					 const QSize &physicalSize)
+{
+	if (!globalLogicalRect.isValid() || !screenGeometry.contains(globalLogicalRect) || physicalSize.isEmpty() ||
+	    !std::isfinite(dpr) || dpr <= 0) {
+		return {};
+	}
+
+	// Do not crop a different or reconfigured monitor using stale selection coordinates.
+	if (std::abs(screenGeometry.width() - physicalSize.width() / dpr) > 1 ||
+	    std::abs(screenGeometry.height() - physicalSize.height() / dpr) > 1) {
+		return {};
+	}
+
+	// Screen positions on Windows stay native even when their logical sizes are scaled.
+	// Use half-open edges so adjacent selections have no one-pixel overlap or gap.
+	const QRect local = globalLogicalRect.translated(-screenGeometry.topLeft());
+	auto edge = [dpr](int value, int logicalExtent, int physicalExtent) {
+		if (value == logicalExtent) {
+			return physicalExtent;
+		}
+		return qRound(std::min(value * dpr, qreal(physicalExtent)));
+	};
+	const int left = edge(local.left(), screenGeometry.width(), physicalSize.width());
+	const int top = edge(local.top(), screenGeometry.height(), physicalSize.height());
+	const int right = edge(local.x() + local.width(), screenGeometry.width(), physicalSize.width());
+	const int bottom = edge(local.y() + local.height(), screenGeometry.height(), physicalSize.height());
+	return {left, top, right - left, bottom - top};
+}
+
+static QSize SelectionPixelSize(const QRect &globalRect, QScreen *display)
+{
+	const qreal dpr = display->devicePixelRatio();
+	const QRect geometry = display->geometry();
+	QSize native = geometry.size() * dpr;
+#ifdef _WIN32
+	// A rounded Qt extent can be a pixel off when scaled back (1707 × 1.5 vs. 2560).
+	if (globalRect.right() == geometry.right() || globalRect.bottom() == geometry.bottom()) {
+		const POINT origin{geometry.x(), geometry.y()};
+		const HMONITOR monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
+		MONITORINFO info{};
+		info.cbSize = sizeof(info);
+		if (monitor && GetMonitorInfoW(monitor, &info)) {
+			const auto &bounds = info.rcMonitor;
+			native = QSize(bounds.right - bounds.left, bounds.bottom - bounds.top);
+		}
+	}
+#endif
+	return BandicamRegionGeometry::ToPhysical(globalRect, geometry, dpr, native).size();
+}
 
 BandicamRegionSelector::BandicamRegionSelector(QWidget *parent)
 	: QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool)
@@ -71,121 +127,123 @@ BandicamRegionSelector::BandicamRegionSelector(QWidget *parent)
 
 	auto *cancelBtn = new QPushButton(QStringLiteral("Отмена (Esc)"), presetBar);
 	cancelBtn->setObjectName(QStringLiteral("cancelBtn"));
-	connect(cancelBtn, &QPushButton::clicked, this, [this]() {
-		hide();
-		emit canceled();
+	connect(cancelBtn, &QPushButton::clicked, this, &BandicamRegionSelector::CancelSelection);
+	connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *display) {
+		if (display == selectionScreen) {
+			CancelSelection();
+		}
 	});
 	layout->addWidget(cancelBtn);
 }
 
 void BandicamRegionSelector::BeginSelection()
 {
-	QRect combined;
-	for (QScreen *screen : QGuiApplication::screens()) {
-		combined = combined.united(screen->geometry());
+	hide();
+	QScreen *initial = QGuiApplication::screenAt(QCursor::pos());
+	if (!initial) {
+		initial = QGuiApplication::primaryScreen();
 	}
-	if (combined.isEmpty()) {
-		if (QScreen *primary = QGuiApplication::primaryScreen())
-			combined = primary->geometry();
-		else
-			combined = QRect(0, 0, 1920, 1080);
-	}
-
-	virtualGeometry = combined;
-	dragging = false;
-	hasSelection = false;
-	lockedSelection = QRect();
-
-	setGeometry(virtualGeometry);
-
-	QScreen *cursorScreen = QGuiApplication::screenAt(QCursor::pos());
-	if (!cursorScreen)
-		cursorScreen = QGuiApplication::primaryScreen();
-
-	presetBar->adjustSize();
-	if (cursorScreen) {
-		const QRect localScreen = cursorScreen->geometry().translated(-virtualGeometry.topLeft());
-		const int x = localScreen.left() + (localScreen.width() - presetBar->width()) / 2;
-		const int y = localScreen.top() + 20;
-		presetBar->move(std::max(8, x), std::max(8, y));
+	if (!initial) {
+		emit canceled();
+		return;
 	}
 
-	show();
+	// A single window spanning multiple displays has only one DPR. Give each screen its
+	// own native window and keep the whole drag on the display where it started.
+	ShowOnScreen(initial);
+	for (QScreen *display : QGuiApplication::screens()) {
+		if (display == initial) {
+			continue;
+		}
+
+		auto *other = new BandicamRegionSelector(this);
+		otherSelectors.append(other);
+		other->setAttribute(Qt::WA_ShowWithoutActivating);
+		connect(other, &BandicamRegionSelector::canceled, this, &BandicamRegionSelector::CancelSelection);
+		connect(other, &BandicamRegionSelector::regionSelected, this,
+			[this](const QRect &area, QScreen *screen) {
+				hide();
+				emit regionSelected(area, screen);
+			});
+		other->ShowOnScreen(display);
+	}
 	raise();
 	activateWindow();
 	setFocus();
 #ifdef _WIN32
-	if (HWND hwnd = reinterpret_cast<HWND>(winId()))
+	if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
 		SetForegroundWindow(hwnd);
+	}
 #endif
-	update();
+}
+
+void BandicamRegionSelector::ShowOnScreen(QScreen *display)
+{
+	selectionScreen = display;
+	setScreen(display);
+	setGeometry(display->geometry());
+	geometryChanged = connect(display, &QScreen::geometryChanged, this, &BandicamRegionSelector::CancelSelection);
+	presetBar->adjustSize();
+	presetBar->move(std::max(0, (width() - presetBar->width()) / 2), 20);
+	show();
+}
+
+void BandicamRegionSelector::hideEvent(QHideEvent *event)
+{
+	disconnect(geometryChanged);
+	selectionScreen.clear();
+	dragging = false;
+	for (auto *other : otherSelectors) {
+		other->hide();
+		other->deleteLater();
+	}
+	otherSelectors.clear();
+	QWidget::hideEvent(event);
+}
+
+void BandicamRegionSelector::CancelSelection()
+{
+	if (selectionScreen) {
+		hide();
+		emit canceled();
+	}
 }
 
 QRect BandicamRegionSelector::CurrentSelectionRect() const
 {
-	if (dragging)
-		return QRect(dragStart, dragCurrent).normalized();
-	if (hasSelection)
-		return lockedSelection;
-	return QRect();
-}
-
-QScreen *BandicamRegionSelector::ScreenForLocalRect(const QRect &localRect) const
-{
-	const QPoint globalCenter = localRect.center() + virtualGeometry.topLeft();
-	QScreen *screen = QGuiApplication::screenAt(globalCenter);
-	if (!screen)
-		screen = QGuiApplication::primaryScreen();
-	return screen;
+	return dragging ? QRect(dragStart, dragCurrent).normalized().intersected(rect()) : QRect();
 }
 
 void BandicamRegionSelector::ApplyPresetSize(int width, int height)
 {
-	QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
-	if (!screen)
-		screen = QGuiApplication::primaryScreen();
-	if (!screen)
+	if (!selectionScreen) {
 		return;
-
-	const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
-	const int logicalW = std::min(screen->geometry().width(), static_cast<int>(std::round(width / dpr)));
-	const int logicalH = std::min(screen->geometry().height(), static_cast<int>(std::round(height / dpr)));
-	const QRect sg = screen->geometry();
-	const QRect globalRect(sg.left() + (sg.width() - logicalW) / 2, sg.top() + (sg.height() - logicalH) / 2,
-			       logicalW, logicalH);
-
-	hide();
-	emit regionSelected(globalRect, screen);
+	}
+	const qreal dpr = selectionScreen->devicePixelRatio();
+	const QSize logical = (QSize(width, height) / dpr).boundedTo(rect().size());
+	QRect area(QPoint(), logical);
+	area.moveCenter(rect().center());
+	FinalizeSelection(area);
 }
 
 void BandicamRegionSelector::SelectFullCurrentScreen()
 {
-	QScreen *screen = QGuiApplication::screenAt(QCursor::pos());
-	if (!screen)
-		screen = QGuiApplication::primaryScreen();
-	if (!screen)
-		return;
-
-	hide();
-	emit regionSelected(screen->geometry(), screen);
+	FinalizeSelection(rect());
 }
 
 void BandicamRegionSelector::FinalizeSelection(const QRect &localRect)
 {
-	if (localRect.width() < 24 || localRect.height() < 24)
+	if (!selectionScreen || localRect.width() < 24 || localRect.height() < 24) {
 		return;
-
-	QScreen *screen = ScreenForLocalRect(localRect);
-	if (!screen)
+	}
+	QScreen *display = selectionScreen;
+	const QRect area = localRect.translated(display->geometry().topLeft());
+	if (!display->geometry().contains(area)) {
+		CancelSelection();
 		return;
-
-	QRect globalRect = localRect.translated(virtualGeometry.topLeft());
-	globalRect = globalRect.intersected(screen->geometry());
-	if (globalRect.width() < 24 || globalRect.height() < 24)
-		return;
-
+	}
 	hide();
-	emit regionSelected(globalRect, screen);
+	emit regionSelected(area, display);
 }
 
 void BandicamRegionSelector::paintEvent(QPaintEvent *)
@@ -233,11 +291,11 @@ void BandicamRegionSelector::paintEvent(QPaintEvent *)
 	p.drawLine(sel.right(), sel.bottom() - cornerLen, sel.right(), sel.bottom());
 
 	// Physical pixel readout pill
-	QScreen *screen = ScreenForLocalRect(sel);
-	const qreal dpr = screen ? std::max<qreal>(1.0, screen->devicePixelRatio()) : 1.0;
-	const int physW = static_cast<int>(std::round(sel.width() * dpr));
-	const int physH = static_cast<int>(std::round(sel.height() * dpr));
-	const QString dimText = QStringLiteral("%1 × %2 px").arg(physW).arg(physH);
+	if (!selectionScreen) {
+		return;
+	}
+	const QSize pixels = SelectionPixelSize(sel.translated(selectionScreen->geometry().topLeft()), selectionScreen);
+	const QString dimText = QStringLiteral("%1 × %2 px").arg(pixels.width()).arg(pixels.height());
 
 	QFont f = font();
 	f.setBold(true);
@@ -250,10 +308,12 @@ void BandicamRegionSelector::paintEvent(QPaintEvent *)
 
 	int pillX = sel.left();
 	int pillY = sel.top() - pillH - 8;
-	if (pillY < 8)
+	if (pillY < 8) {
 		pillY = sel.top() + 8;
-	if (pillX + pillW > width() - 8)
+	}
+	if (pillX + pillW > width() - 8) {
 		pillX = width() - pillW - 8;
+	}
 
 	const QRect pillRect(pillX, pillY, pillW, pillH);
 	p.setPen(QPen(QColor("#22c55e"), 1));
@@ -266,18 +326,18 @@ void BandicamRegionSelector::paintEvent(QPaintEvent *)
 void BandicamRegionSelector::mousePressEvent(QMouseEvent *event)
 {
 	if (event->button() == Qt::RightButton) {
-		hide();
-		emit canceled();
+		CancelSelection();
 		return;
 	}
-	if (event->button() != Qt::LeftButton)
+	if (event->button() != Qt::LeftButton) {
 		return;
+	}
 
-	if (presetBar && presetBar->geometry().contains(event->pos()))
+	if (presetBar && presetBar->geometry().contains(event->pos())) {
 		return;
+	}
 
 	dragging = true;
-	hasSelection = false;
 	dragStart = event->pos();
 	dragCurrent = event->pos();
 	update();
@@ -285,39 +345,36 @@ void BandicamRegionSelector::mousePressEvent(QMouseEvent *event)
 
 void BandicamRegionSelector::mouseMoveEvent(QMouseEvent *event)
 {
-	if (dragging)
+	if (dragging) {
 		dragCurrent = event->pos();
+	}
 	update();
 }
 
 void BandicamRegionSelector::mouseReleaseEvent(QMouseEvent *event)
 {
-	if (event->button() != Qt::LeftButton || !dragging)
+	if (event->button() != Qt::LeftButton || !dragging) {
 		return;
-
-	dragging = false;
-	dragCurrent = event->pos();
-	const QRect sel = QRect(dragStart, dragCurrent).normalized();
-	if (sel.width() >= 24 && sel.height() >= 24) {
-		lockedSelection = sel;
-		hasSelection = true;
-		FinalizeSelection(sel);
-	} else {
-		update();
 	}
+
+	dragCurrent = event->pos();
+	const QRect sel = CurrentSelectionRect();
+	dragging = false;
+	update();
+	FinalizeSelection(sel);
 }
 
 void BandicamRegionSelector::keyPressEvent(QKeyEvent *event)
 {
 	if (event->key() == Qt::Key_Escape) {
-		hide();
-		emit canceled();
+		CancelSelection();
 		return;
 	}
 	if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
 		const QRect sel = CurrentSelectionRect();
-		if (sel.width() >= 24 && sel.height() >= 24)
+		if (sel.width() >= 24 && sel.height() >= 24) {
 			FinalizeSelection(sel);
+		}
 		return;
 	}
 	QWidget::keyPressEvent(event);
@@ -326,8 +383,7 @@ void BandicamRegionSelector::keyPressEvent(QKeyEvent *event)
 void BandicamRegionSelector::closeEvent(QCloseEvent *event)
 {
 	event->ignore();
-	hide();
-	emit canceled();
+	CancelSelection();
 }
 
 // ============================================================================
@@ -341,74 +397,97 @@ BandicamRegionFrame::BandicamRegionFrame(QWidget *parent)
 	setAttribute(Qt::WA_TranslucentBackground, true);
 	setAttribute(Qt::WA_TransparentForMouseEvents, true);
 	setAttribute(Qt::WA_ShowWithoutActivating, true);
+	connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *display) {
+		if (display == targetScreen) {
+			SetTargetRegion({});
+		}
+	});
 }
 
 void BandicamRegionFrame::SetTargetRegion(const QRect &globalLogicalRect)
 {
+	disconnect(geometryChanged);
 	targetRect = globalLogicalRect;
-	if (!targetRect.isValid() || targetRect.width() < 24 || targetRect.height() < 24) {
-		hide();
-		return;
+	targetScreen = targetRect.isValid() ? QGuiApplication::screenAt(targetRect.center()) : nullptr;
+	if (targetScreen) {
+		geometryChanged = connect(targetScreen, &QScreen::geometryChanged, this, [this]() {
+			// A saved rectangle must never silently follow a changed display.
+			SetTargetRegion({});
+		});
 	}
-	UpdateGeometryForTarget();
-	if (frameEnabled) {
-		show();
-		ExcludeFromCapture();
-		update();
-	}
+	UpdateFrame();
 }
 
 void BandicamRegionFrame::SetState(State state, const QString &statusText)
 {
 	currentState = state;
 	bannerText = statusText;
-	if (isVisible())
+	if (isVisible()) {
 		update();
+	}
 }
 
 void BandicamRegionFrame::SetFrameEnabled(bool enabled)
 {
 	frameEnabled = enabled;
-	if (!frameEnabled) {
-		hide();
-	} else if (targetRect.isValid() && targetRect.width() >= 24 && targetRect.height() >= 24) {
-		UpdateGeometryForTarget();
-		show();
-		ExcludeFromCapture();
-		update();
-	}
+	UpdateFrame();
 }
 
-void BandicamRegionFrame::UpdateGeometryForTarget()
+void BandicamRegionFrame::UpdateFrame()
 {
+	if (!frameEnabled || !targetScreen || targetRect.width() < 24 || targetRect.height() < 24 ||
+	    !targetScreen->geometry().contains(targetRect)) {
+		hide();
+		return;
+	}
+
 	const int pad = kBorderThickness + kOuterMargin;
 	const QRect outer(targetRect.left() - pad, targetRect.top() - pad - kTopBannerHeight,
 			  targetRect.width() + pad * 2, targetRect.height() + pad * 2 + kTopBannerHeight);
+	setScreen(targetScreen);
 	setGeometry(outer);
+	if (!ExcludeFromCapture()) {
+		hide();
+		return;
+	}
+	show();
+	update();
 }
 
-void BandicamRegionFrame::ExcludeFromCapture()
+bool BandicamRegionFrame::ExcludeFromCapture()
 {
 #ifdef _WIN32
+	// WDA_EXCLUDEFROMCAPTURE becomes a black rectangle on pre-2004 Windows.
+	// Leave the overlay hidden on failure rather than recording a misleading frame.
+	if (!SetDisplayAffinitySupported()) {
+		blog(LOG_WARNING, "[Recorder] Region frame hidden: capture exclusion is unsupported");
+		return false;
+	}
 	HWND hwnd = reinterpret_cast<HWND>(winId());
-	if (hwnd) {
-		SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-		LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-		SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE);
+	if (!hwnd || !windowHandle()) {
+		blog(LOG_WARNING, "[Recorder] Region frame hidden: no native window");
+		return false;
+	}
+	windowHandle()->setProperty("isOBSRecorderFrame", true);
+	if (!SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)) {
+		const DWORD error = GetLastError();
+		blog(LOG_WARNING, "[Recorder] Region frame hidden: SetWindowDisplayAffinity failed (%lu)", error);
+		return false;
+	}
+	DWORD affinity = WDA_NONE;
+	if (!GetWindowDisplayAffinity(hwnd, &affinity) || affinity != WDA_EXCLUDEFROMCAPTURE) {
+		blog(LOG_WARNING, "[Recorder] Region frame hidden: capture exclusion could not be verified");
+		return false;
 	}
 #endif
-}
-
-void BandicamRegionFrame::showEvent(QShowEvent *event)
-{
-	QWidget::showEvent(event);
-	ExcludeFromCapture();
+	return true;
 }
 
 void BandicamRegionFrame::paintEvent(QPaintEvent *)
 {
-	if (!targetRect.isValid())
+	if (!targetRect.isValid()) {
 		return;
+	}
 
 	QPainter p(this);
 	p.setRenderHint(QPainter::Antialiasing, true);
@@ -417,18 +496,20 @@ void BandicamRegionFrame::paintEvent(QPaintEvent *)
 	QString label = bannerText;
 	if (currentState == State::Recording) {
 		accent = QColor("#ef4444");
-		if (label.isEmpty())
+		if (label.isEmpty()) {
 			label = QStringLiteral("● REC");
+		}
 	} else if (currentState == State::Paused) {
 		accent = QColor("#f59e0b");
-		if (label.isEmpty())
+		if (label.isEmpty()) {
 			label = QStringLiteral("Ⅱ ПАУЗА");
+		}
 	} else if (label.isEmpty()) {
-		QScreen *screen = QGuiApplication::screenAt(targetRect.center());
-		const qreal dpr = screen ? std::max<qreal>(1.0, screen->devicePixelRatio()) : 1.0;
-		label = QStringLiteral("Область %1×%2")
-				.arg(static_cast<int>(std::round(targetRect.width() * dpr)))
-				.arg(static_cast<int>(std::round(targetRect.height() * dpr)));
+		if (!targetScreen) {
+			return;
+		}
+		const QSize pixels = SelectionPixelSize(targetRect, targetScreen);
+		label = QStringLiteral("Область %1×%2").arg(pixels.width()).arg(pixels.height());
 	}
 
 	const int pad = kBorderThickness + kOuterMargin;
