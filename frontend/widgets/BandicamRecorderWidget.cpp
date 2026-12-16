@@ -3090,6 +3090,15 @@ void BandicamRecorderWidget::ApplyVideoSettingsToConfig(QWidget *control)
 	} else if (outputChanged && compatible) {
 		try {
 			candidate.reset(CreateSimpleOutputHandler(main));
+			// libobs can return a non-null placeholder when the output module is missing.
+			auto videoOutput = [](obs_output_t *output) {
+				return output && (obs_output_get_flags(output) & OBS_OUTPUT_VIDEO);
+			};
+			if (candidate && (!videoOutput(candidate->fileOutput) ||
+					  (candidate->replayBuffer && !videoOutput(candidate->replayBuffer)))) {
+				blog(LOG_ERROR, "Recorder: video output module unavailable");
+				candidate.reset();
+			}
 		} catch (const char *reason) {
 			blog(LOG_ERROR, "Recorder: output setup failed: %s", reason);
 		} catch (const std::exception &error) {
