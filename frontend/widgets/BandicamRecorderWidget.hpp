@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "BandicamCapture.hpp"
+
 #include <obs.hpp>
 
 #include <QElapsedTimer>
@@ -117,10 +119,14 @@ private:
 	void UpdateWebcamButtonState();
 	void UpdateCursorButtonState();
 
-	void SelectCaptureMode(CaptureMode mode, bool configureIfNeeded);
+	void SelectCaptureMode(CaptureMode mode);
+	void SyncModeButtons(bool haveSource);
+	bool CanEditCapture();
+	void CommitCaptureEdit(const QString &label, BandicamCapture::Edit edit);
+	void ActivateRecorderScene(obs_scene_t *scene);
 	void StartRegionSelection();
 	void ApplySelectedRegion(const QRect &globalLogicalRect, QScreen *screen);
-	void ConfigureOrAddCaptureSource(CaptureMode mode, bool replaceExisting);
+	void ConfigureOrAddCaptureSource(CaptureMode mode);
 	void ConfigureCurrentPrimarySource();
 	void RemovePrimaryCaptureSource();
 	bool EnsureCaptureSourceBeforeRecording();
@@ -155,6 +161,7 @@ private:
 	bool syncingUi = false;
 	bool configuringDialogOpen = false;
 	bool regionSelectionActive = false;
+	std::string pendingRegionTarget;
 
 	ViewMode currentViewMode = ViewMode::Studio;
 	CaptureMode currentCaptureMode = CaptureMode::Screen;

@@ -57,6 +57,7 @@
 #include <QPromise>
 #include <QPushButton>
 #include <QScreen>
+#include <QScopeGuard>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -490,43 +491,95 @@ bool IsCaptureSourceId(const char *unversionedId)
 	       strcmp(unversionedId, "window_capture") == 0 || strcmp(unversionedId, "display_capture") == 0;
 }
 
-std::string UniqueSourceName(const char *base)
+// A dialog may run a nested event loop. Reject stale results after a scene
+// switch or a primary source replacement instead of editing the new target.
+std::string CaptureTarget(obs_scene_t *scene)
 {
-	std::string name = base;
-	for (uint32_t suffix = 2;; ++suffix) {
-		OBSSourceAutoRelease existing(obs_get_source_by_name(name.c_str()));
-		if (!existing)
-			return name;
-		name = std::string(base) + " (" + std::to_string(suffix) + ")";
+	if (!scene) {
+		return {};
 	}
+	OBSSceneItem item = BandicamCapture::Find(scene, BandicamCapture::Role::Primary);
+	std::string token = obs_source_get_uuid(obs_scene_get_source(scene));
+	if (item) {
+		token += obs_source_get_uuid(obs_sceneitem_get_source(item));
+	}
+	return token;
 }
 
-bool IsWebcamSourceId(const char *unversionedId)
+#ifdef _WIN32
+void FitCapture(obs_sceneitem_t *item)
 {
-	if (!unversionedId)
-		return false;
-	return strcmp(unversionedId, "dshow_input") == 0 || strcmp(unversionedId, "v4l2_input") == 0 ||
-	       strcmp(unversionedId, "av_capture_input") == 0;
+	obs_video_info info{};
+	if (!obs_get_video_info(&info) || !info.base_width || !info.base_height) {
+		return;
+	}
+
+	vec2 bounds{static_cast<float>(info.base_width), static_cast<float>(info.base_height)};
+	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
+	obs_sceneitem_set_bounds(item, &bounds);
+}
+#endif
+
+QRect StoredArea(obs_sceneitem_t *item)
+{
+	OBSDataAutoRelease data = obs_sceneitem_get_private_settings(item);
+	return {static_cast<int>(obs_data_get_int(data, "recorder.x")),
+		static_cast<int>(obs_data_get_int(data, "recorder.y")),
+		static_cast<int>(obs_data_get_int(data, "recorder.w")),
+		static_cast<int>(obs_data_get_int(data, "recorder.h"))};
 }
 
-struct AddSceneItemData {
-	obs_source_t *source = nullptr;
-	obs_sceneitem_t *sceneItem = nullptr;
-};
-
-void AddSceneItemAtomic(void *data, obs_scene_t *scene)
+void StoreArea(obs_sceneitem_t *item, const QRect &rect)
 {
-	auto *d = static_cast<AddSceneItemData *>(data);
-	d->sceneItem = obs_scene_add(scene, d->source);
+	OBSDataAutoRelease data = obs_sceneitem_get_private_settings(item);
+	obs_data_set_int(data, "recorder.x", rect.x());
+	obs_data_set_int(data, "recorder.y", rect.y());
+	obs_data_set_int(data, "recorder.w", rect.width());
+	obs_data_set_int(data, "recorder.h", rect.height());
 }
 
-bool SelectSingleSceneItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
+// Capture plugins may set OBS_SOURCE_DO_NOT_DUPLICATE. obs_source_duplicate
+// would then return the live input, so create an independent copy explicitly.
+OBSSourceAutoRelease NewCapture(const char *id, const char *name, obs_sceneitem_t *previous)
 {
-	auto *target = static_cast<obs_sceneitem_t *>(param);
-	if (obs_sceneitem_is_group(item))
-		obs_sceneitem_group_enum_items(item, SelectSingleSceneItem, param);
-	obs_sceneitem_select(item, item == target);
-	return true;
+	const char *latest = obs_get_latest_input_type_id(id);
+	if (!latest) {
+		return nullptr;
+	}
+
+	auto *old = previous ? obs_sceneitem_get_source(previous) : nullptr;
+	const bool sameType = old && strcmp(obs_source_get_unversioned_id(old), id) == 0;
+	OBSDataAutoRelease data = obs_data_create();
+	if (sameType) {
+		// Copying a non-duplicable filter would attach the original instance
+		// to a second parent. Refuse rather than mutate the live chain.
+		bool safe = true;
+		obs_source_enum_filters(
+			old,
+			[](obs_source_t *, obs_source_t *filter, void *data) {
+				if (obs_source_get_output_flags(filter) & OBS_SOURCE_DO_NOT_DUPLICATE) {
+					*static_cast<bool *>(data) = false;
+				}
+			},
+			&safe);
+		if (!safe) {
+			return nullptr;
+		}
+		OBSDataAutoRelease settings = obs_source_get_settings(old);
+		obs_data_apply(data, settings);
+	}
+
+	OBSSourceAutoRelease result =
+		obs_source_create(latest, BandicamCapture::UniqueName(name).c_str(), data, nullptr);
+	if (result && sameType) {
+		obs_source_copy_filters(result, old);
+		obs_source_set_audio_mixers(result, obs_source_get_audio_mixers(old));
+		obs_source_set_muted(result, obs_source_muted(old));
+		obs_source_set_volume(result, obs_source_get_volume(old));
+		obs_source_set_sync_offset(result, obs_source_get_sync_offset(old));
+	}
+	return result;
 }
 
 QString FormatBytesCompact(uint64_t bytes)
@@ -571,6 +624,38 @@ WinMonitorMatch FindWindowsMonitorForPhysicalPoint(int physX, int physY)
 		out.deviceId = mi.szDevice;
 	}
 	return out;
+}
+
+QScreen *SelectedMonitor(obs_data_t *settings)
+{
+	const char *id = obs_data_get_string(settings, "monitor_id");
+	for (auto *screen : QGuiApplication::screens()) {
+		const QRect bounds = screen->geometry();
+		const auto mon = FindWindowsMonitorForPhysicalPoint(bounds.left(), bounds.top());
+		if (mon.found && (mon.deviceId == id || mon.deviceName == id)) {
+			return screen;
+		}
+	}
+	return nullptr;
+}
+
+bool AreaMatches(obs_sceneitem_t *item, const QRect &area, QScreen *screen)
+{
+	if (!screen) {
+		return false;
+	}
+	const QRect bounds = screen->geometry();
+	const auto mon = FindWindowsMonitorForPhysicalPoint(bounds.left(), bounds.top());
+	if (!mon.found) {
+		return false;
+	}
+	const QSize size(static_cast<int>(mon.rect.right - mon.rect.left),
+			 static_cast<int>(mon.rect.bottom - mon.rect.top));
+	const QRect native = BandicamRegionGeometry::ToPhysical(area, bounds, screen->devicePixelRatio(), size);
+	obs_sceneitem_crop crop{};
+	obs_sceneitem_get_crop(item, &crop);
+	return native.isValid() && native == QRect(crop.left, crop.top, size.width() - crop.left - crop.right,
+						   size.height() - crop.top - crop.bottom);
 }
 #endif
 
@@ -709,8 +794,8 @@ BandicamRecorderWidget::BandicamRecorderWidget(OBSBasic *mainWindow, QWidget *pa
 		    main->isMinimized())
 			return;
 		SyncAudioControls();
-		UpdateWebcamButtonState();
-		UpdateCursorButtonState();
+		if (!configuringDialogOpen && !regionSelectionActive)
+			RefreshActiveSourceInfo();
 		if (lastRecUiState != 0 && !main->RecordingActive())
 			UpdateRecordingUi();
 		if (!main->RecordingActive())
@@ -870,7 +955,7 @@ QWidget *BandicamRecorderWidget::BuildTopBar()
 		btn->setProperty("role", QStringLiteral("modeBtn"));
 		btn->setCheckable(true);
 		btn->setToolTip(tip);
-		connect(btn, &QPushButton::clicked, this, [this, mode]() { SelectCaptureMode(mode, true); });
+		connect(btn, &QPushButton::clicked, this, [this, mode]() { SelectCaptureMode(mode); });
 		return btn;
 	};
 
@@ -1173,7 +1258,7 @@ QWidget *BandicamRecorderWidget::BuildHomePage()
 		btn->setCheckable(true);
 		btn->setMinimumHeight(74);
 		btn->setIconSize(QSize(24, 24));
-		connect(btn, &QPushButton::clicked, this, [this, mode]() { SelectCaptureMode(mode, true); });
+		connect(btn, &QPushButton::clicked, this, [this, mode]() { SelectCaptureMode(mode); });
 		return btn;
 	};
 
@@ -1596,8 +1681,7 @@ QWidget *BandicamRecorderWidget::BuildGeneralPage()
 		if (syncingUi)
 			return;
 		showRegionFrame = checked;
-		if (regionFrame)
-			regionFrame->SetFrameEnabled(showRegionFrame);
+		RefreshActiveSourceInfo();
 		SavePreferences();
 	});
 	connect(startInBandicamCheck, &QCheckBox::toggled, this, [this](bool checked) {
@@ -1961,53 +2045,60 @@ void BandicamRecorderWidget::ToggleAudioChannel(uint32_t channel, const QString 
 OBSSceneItem BandicamRecorderWidget::FindPrimaryCaptureItem(OBSScene *outScene) const
 {
 	OBSScene scene = main->GetCurrentScene();
-	if (outScene)
+	if (outScene) {
 		*outScene = scene;
-	if (!scene)
-		return nullptr;
-
-	struct SearchCtx {
-		OBSSceneItem found;
-	} ctx;
-
-	obs_scene_enum_items(
-		scene.Get(),
-		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
-			auto *c = static_cast<SearchCtx *>(param);
-			obs_source_t *src = obs_sceneitem_get_source(item);
-			if (src && IsCaptureSourceId(obs_source_get_unversioned_id(src))) {
-				c->found = item;
-			}
-			return true;
-		},
-		&ctx);
-	return ctx.found;
+	}
+	return BandicamCapture::Find(scene, BandicamCapture::Role::Primary);
 }
 
 OBSSceneItem BandicamRecorderWidget::FindWebcamItem(OBSScene *outScene) const
 {
 	OBSScene scene = main->GetCurrentScene();
-	if (outScene)
+	if (outScene) {
 		*outScene = scene;
-	if (!scene)
-		return nullptr;
+	}
+	return BandicamCapture::Find(scene, BandicamCapture::Role::Webcam);
+}
 
-	struct SearchCtx {
-		OBSSceneItem found;
-	} ctx;
+bool BandicamRecorderWidget::CanEditCapture()
+{
+	if (shuttingDown || configuringDialogOpen || regionSelectionActive) {
+		return false;
+	}
+	if (main->Active() || main->IsPreviewProgramMode() || !main->GetCurrentScene()) {
+		ShowToast(QTStr("Recorder.Capture.Busy"), true);
+		return false;
+	}
+	return true;
+}
 
-	obs_scene_enum_items(
-		scene.Get(),
-		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
-			auto *c = static_cast<SearchCtx *>(param);
-			obs_source_t *src = obs_sceneitem_get_source(item);
-			if (src && IsWebcamSourceId(obs_source_get_unversioned_id(src))) {
-				c->found = item;
-			}
-			return true;
-		},
-		&ctx);
-	return ctx.found;
+void BandicamRecorderWidget::ActivateRecorderScene(obs_scene_t *scene)
+{
+	if (main->GetCurrentScene().Get() != scene) {
+		main->SetCurrentScene(scene, true);
+	}
+}
+
+void BandicamRecorderWidget::CommitCaptureEdit(const QString &label, BandicamCapture::Edit edit)
+{
+	auto replay = [widget = QPointer<BandicamRecorderWidget>(this),
+		       action =
+			       std::make_shared<BandicamCapture::Edit>(std::move(edit))](const std::string &direction) {
+		if (!widget || !widget->CanEditCapture()) {
+			return;
+		}
+		if (!action->Replay(direction == "redo",
+				    [widget](obs_scene_t *scene) { widget->ActivateRecorderScene(scene); })) {
+			blog(LOG_WARNING, "[Recorder] Capture edit is stale or no longer safe to replay");
+			widget->ShowToast(QTStr("Recorder.Capture.Changed"), true);
+			return;
+		}
+		widget->main->SaveProject();
+		widget->RefreshActiveSourceInfo();
+	};
+	main->undo_s.add_action(label, replay, replay, "undo", "redo");
+	main->SaveProject();
+	RefreshActiveSourceInfo();
 }
 
 void BandicamRecorderWidget::UpdateWebcamButtonState()
@@ -2020,13 +2111,21 @@ void BandicamRecorderWidget::UpdateWebcamButtonState()
 
 void BandicamRecorderWidget::ToggleWebcamOverlay()
 {
+	const auto refresh = qScopeGuard([this] { UpdateWebcamButtonState(); });
+	if (!CanEditCapture()) {
+		return;
+	}
 	OBSScene scene;
 	OBSSceneItem camItem = FindWebcamItem(&scene);
+	BandicamCapture::Edit edit;
 	if (camItem) {
-		const bool nextVis = !obs_sceneitem_visible(camItem.Get());
-		obs_sceneitem_set_visible(camItem.Get(), nextVis);
-		UpdateWebcamButtonState();
-		ShowToast(nextVis ? QStringLiteral("Веб-камера включена") : QStringLiteral("Веб-камера скрыта"));
+		if (!edit.ToggleWebcam(scene)) {
+			ShowToast(QTStr("Recorder.Capture.Changed"), true);
+			return;
+		}
+		CommitCaptureEdit(QTStr("Recorder.Capture.Camera"), std::move(edit));
+		ShowToast(obs_sceneitem_visible(camItem) ? QStringLiteral("Веб-камера включена")
+							 : QStringLiteral("Веб-камера скрыта"));
 		return;
 	}
 
@@ -2037,26 +2136,18 @@ void BandicamRecorderWidget::ToggleWebcamOverlay()
 #endif
 	if (!IsInputRegistered(camId)) {
 		ShowToast(QStringLiteral("Модуль веб-камеры недоступен"), true);
-		UpdateWebcamButtonState();
 		return;
 	}
 	const char *latestId = obs_get_latest_input_type_id(camId);
 	if (!latestId || !scene) {
-		UpdateWebcamButtonState();
 		return;
 	}
 
-	const std::string name = UniqueSourceName("Веб-камера");
-
-	if (configuringDialogOpen)
-		return;
-	configuringDialogOpen = true;
-	const auto resetGuard = [this]() { configuringDialogOpen = false; };
+	const auto target = CaptureTarget(scene);
+	const std::string name = BandicamCapture::UniqueName("Веб-камера");
 
 	OBSSourceAutoRelease source(obs_source_create(latestId, name.c_str(), nullptr, nullptr));
 	if (!source) {
-		resetGuard();
-		UpdateWebcamButtonState();
 		return;
 	}
 
@@ -2075,38 +2166,39 @@ void BandicamRecorderWidget::ToggleWebcamOverlay()
 	lay->addWidget(props, 1);
 	lay->addWidget(btns);
 
+	configuringDialogOpen = true;
 	const int execResult = dlg.exec();
-	resetGuard();
-	if (execResult != QDialog::Accepted) {
-		obs_source_remove(source.Get());
-		UpdateWebcamButtonState();
+	configuringDialogOpen = false;
+	if (execResult != QDialog::Accepted || !CanEditCapture() || CaptureTarget(main->GetCurrentScene()) != target ||
+	    FindWebcamItem()) {
+		obs_source_remove(source);
 		return;
 	}
-	if (props->DeferUpdate())
+	if (props->DeferUpdate()) {
 		props->UpdateSettings();
-
-	AddSceneItemData addData{source.Get(), nullptr};
-	obs_enter_graphics();
-	obs_scene_atomic_update(scene.Get(), AddSceneItemAtomic, &addData);
-	obs_leave_graphics();
-
-	if (addData.sceneItem) {
-		// Position webcam as a clean bottom-right PiP box (24% of canvas width)
-		obs_video_info ovi{};
-		if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
-			const float pipW = ovi.base_width * 0.24f;
-			const float pipH = pipW * 9.0f / 16.0f;
-			const float margin = 24.0f;
-			vec2 pos{ovi.base_width - pipW - margin, ovi.base_height - pipH - margin};
-			vec2 bounds{pipW, pipH};
-			obs_sceneitem_set_pos(addData.sceneItem, &pos);
-			obs_sceneitem_set_bounds_type(addData.sceneItem, OBS_BOUNDS_SCALE_INNER);
-			obs_sceneitem_set_bounds(addData.sceneItem, &bounds);
-			obs_sceneitem_set_order(addData.sceneItem, OBS_ORDER_MOVE_TOP);
-		}
-		ShowToast(QStringLiteral("Веб-камера добавлена в правый нижний угол"));
 	}
-	UpdateWebcamButtonState();
+
+	auto position = [](obs_sceneitem_t *item) {
+		obs_video_info info{};
+		if (!obs_get_video_info(&info) || !info.base_width || !info.base_height) {
+			return;
+		}
+		const float width = info.base_width * 0.24f;
+		const float height = width * 9.0f / 16.0f;
+		vec2 pos{info.base_width - width - 24.0f, info.base_height - height - 24.0f};
+		vec2 bounds{width, height};
+		obs_sceneitem_set_pos(item, &pos);
+		obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+		obs_sceneitem_set_bounds(item, &bounds);
+	};
+	if (!edit.Replace(scene, BandicamCapture::Role::Webcam, source, position,
+			  [this](obs_scene_t *dest) { ActivateRecorderScene(dest); })) {
+		obs_source_remove(source);
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	CommitCaptureEdit(QTStr("Recorder.Capture.Camera"), std::move(edit));
+	ShowToast(QStringLiteral("Веб-камера добавлена в правый нижний угол"));
 }
 
 void BandicamRecorderWidget::UpdateCursorButtonState()
@@ -2118,10 +2210,11 @@ void BandicamRecorderWidget::UpdateCursorButtonState()
 		if (src) {
 			const char *id = obs_source_get_unversioned_id(src);
 			OBSDataAutoRelease settings = obs_source_get_settings(src);
-			if (id && strcmp(id, "window_capture") == 0)
+			if (id && strcmp(id, "window_capture") == 0) {
 				showCursor = obs_data_get_bool(settings.Get(), "cursor");
-			else
+			} else {
 				showCursor = obs_data_get_bool(settings.Get(), "capture_cursor");
+			}
 		}
 	}
 
@@ -2135,70 +2228,80 @@ void BandicamRecorderWidget::UpdateCursorButtonState()
 
 void BandicamRecorderWidget::ToggleCursorCapture()
 {
-	const bool showCursor = cursorBtn->isChecked();
-	OBSScene scene = main->GetCurrentScene();
-	if (scene) {
-		struct CursorCtx {
-			bool value;
-		} ctx{showCursor};
-		obs_scene_enum_items(
-			scene.Get(),
-			[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
-				auto *c = static_cast<CursorCtx *>(param);
-				obs_source_t *src = obs_sceneitem_get_source(item);
-				if (!src)
-					return true;
-				const char *id = obs_source_get_unversioned_id(src);
-				if (!IsCaptureSourceId(id))
-					return true;
-				OBSDataAutoRelease settings = obs_source_get_settings(src);
-				if (strcmp(id, "window_capture") == 0)
-					obs_data_set_bool(settings.Get(), "cursor", c->value);
-				else
-					obs_data_set_bool(settings.Get(), "capture_cursor", c->value);
-				obs_source_update(src, settings.Get());
-				return true;
-			},
-			&ctx);
+	const auto refresh = qScopeGuard([this] { UpdateCursorButtonState(); });
+	if (!CanEditCapture()) {
+		return;
 	}
-	if (videoCursorCheck) {
-		QSignalBlocker b(videoCursorCheck);
-		videoCursorCheck->setChecked(showCursor);
-	}
-	ShowToast(showCursor ? QStringLiteral("Курсор мыши: показывать") : QStringLiteral("Курсор мыши: скрывать"));
-}
-
-void BandicamRecorderWidget::SelectCaptureMode(CaptureMode mode, bool configureIfNeeded)
-{
-	currentCaptureMode = mode;
-
-	auto syncChecked = [mode](QPushButton *btn, CaptureMode m) {
-		if (!btn)
-			return;
-		QSignalBlocker b(btn);
-		btn->setChecked(mode == m);
-	};
-	syncChecked(modeAreaBtn, CaptureMode::Area);
-	syncChecked(modeScreenBtn, CaptureMode::Screen);
-	syncChecked(modeGameBtn, CaptureMode::Game);
-	syncChecked(modeWindowBtn, CaptureMode::Window);
-	syncChecked(cardAreaBtn, CaptureMode::Area);
-	syncChecked(cardScreenBtn, CaptureMode::Screen);
-	syncChecked(cardGameBtn, CaptureMode::Game);
-	syncChecked(cardWindowBtn, CaptureMode::Window);
-
-	if (mode != CaptureMode::Area && regionFrame)
-		regionFrame->hide();
-
-	if (!configureIfNeeded) {
-		RefreshActiveSourceInfo();
+	OBSScene scene;
+	OBSSceneItem item = FindPrimaryCaptureItem(&scene);
+	if (!item) {
+		ShowToast(QTStr("Recorder.Capture.Select"), true);
 		return;
 	}
 
+	const bool show = cursorBtn->isChecked();
+	auto *src = obs_sceneitem_get_source(item);
+	const char *id = obs_source_get_unversioned_id(src);
+	auto candidate = NewCapture(id, "Recorder", item);
+	if (!candidate) {
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_bool(settings, strcmp(id, "window_capture") == 0 ? "cursor" : "capture_cursor", show);
+	obs_source_update(candidate, settings);
+
+	auto copyLayout = [&item](obs_sceneitem_t *added) {
+		obs_transform_info transform{};
+		obs_sceneitem_get_info2(item, &transform);
+		obs_sceneitem_set_info2(added, &transform);
+		obs_sceneitem_crop crop{};
+		obs_sceneitem_get_crop(item, &crop);
+		obs_sceneitem_set_crop(added, &crop);
+		obs_sceneitem_set_scale_filter(added, obs_sceneitem_get_scale_filter(item));
+		obs_sceneitem_set_blending_mode(added, obs_sceneitem_get_blending_mode(item));
+		obs_sceneitem_set_blending_method(added, obs_sceneitem_get_blending_method(item));
+		obs_sceneitem_set_visible(added, obs_sceneitem_visible(item));
+		StoreArea(added, StoredArea(item));
+	};
+	BandicamCapture::Edit edit;
+	if (!edit.Replace(scene, BandicamCapture::Role::Primary, candidate, copyLayout,
+			  [this](obs_scene_t *dest) { ActivateRecorderScene(dest); })) {
+		obs_source_remove(candidate);
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	CommitCaptureEdit(QTStr("Recorder.Capture.Cursor"), std::move(edit));
+	ShowToast(show ? QStringLiteral("Курсор мыши: показывать") : QStringLiteral("Курсор мыши: скрывать"));
+}
+
+void BandicamRecorderWidget::SyncModeButtons(bool haveSource)
+{
+	auto sync = [this, haveSource](QPushButton *btn, CaptureMode mode) {
+		if (btn) {
+			QSignalBlocker blocker(btn);
+			btn->setChecked(haveSource && mode == currentCaptureMode);
+		}
+	};
+	sync(modeAreaBtn, CaptureMode::Area);
+	sync(modeScreenBtn, CaptureMode::Screen);
+	sync(modeGameBtn, CaptureMode::Game);
+	sync(modeWindowBtn, CaptureMode::Window);
+	sync(cardAreaBtn, CaptureMode::Area);
+	sync(cardScreenBtn, CaptureMode::Screen);
+	sync(cardGameBtn, CaptureMode::Game);
+	sync(cardWindowBtn, CaptureMode::Window);
+}
+
+void BandicamRecorderWidget::SelectCaptureMode(CaptureMode mode)
+{
+	// Qt already toggled the clicked button. Restore the committed mode until
+	// the picker/dialog has succeeded, including Esc and plugin failure paths.
+	RefreshActiveSourceInfo();
 	if (mode == CaptureMode::Area) {
 		StartRegionSelection();
 	} else {
-		ConfigureOrAddCaptureSource(mode, true);
+		ConfigureOrAddCaptureSource(mode);
 	}
 }
 
@@ -2208,8 +2311,10 @@ void BandicamRecorderWidget::StartRegionSelection()
 	ShowToast(QStringLiteral("Выбор прямоугольной области доступен в Windows"), true);
 	return;
 #endif
-	if (regionSelectionActive || configuringDialogOpen)
+	if (!CanEditCapture()) {
 		return;
+	}
+	pendingRegionTarget = CaptureTarget(main->GetCurrentScene());
 	regionSelectionActive = true;
 	if (!regionSelector) {
 		regionSelector = new BandicamRegionSelector(nullptr);
@@ -2221,21 +2326,23 @@ void BandicamRecorderWidget::StartRegionSelection()
 			main->raise();
 			main->activateWindow();
 			RefreshActiveSourceInfo();
-			if (regionFrame && showRegionFrame && currentCaptureMode == CaptureMode::Area)
-				regionFrame->SetFrameEnabled(true);
+			pendingRegionTarget.clear();
 		});
 	}
-	if (regionFrame)
+	if (regionFrame) {
 		regionFrame->hide();
+	}
 
 	// Briefly hide main window so the user can select any part of their desktop unobstructed
 	const bool wasVisible = main->isVisible();
-	if (wasVisible)
+	if (wasVisible) {
 		main->hide();
+	}
 
 	QTimer::singleShot(120, this, [this]() {
-		if (regionSelector && regionSelectionActive)
+		if (regionSelector && regionSelectionActive) {
 			regionSelector->BeginSelection();
+		}
 	});
 }
 
@@ -2245,121 +2352,76 @@ void BandicamRecorderWidget::ApplySelectedRegion(const QRect &globalLogicalRect,
 	main->showNormal();
 	main->raise();
 	main->activateWindow();
+	const auto refresh = qScopeGuard([this] {
+		pendingRegionTarget.clear();
+		RefreshActiveSourceInfo();
+	});
 
-	if (!screen || !globalLogicalRect.isValid())
+	if (!screen || !globalLogicalRect.isValid() || !CanEditCapture()) {
 		return;
+	}
 
 #ifdef _WIN32
+	OBSScene scene = main->GetCurrentScene();
+	if (CaptureTarget(scene) != pendingRegionTarget) {
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
 	if (!IsInputRegistered("monitor_capture")) {
 		ShowToast(QStringLiteral("Модуль захвата экрана недоступен"), true);
 		return;
 	}
 
-	const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
 	const QRect sg = screen->geometry();
-	const int localPhysX = static_cast<int>(std::round((globalLogicalRect.left() - sg.left()) * dpr));
-	const int localPhysY = static_cast<int>(std::round((globalLogicalRect.top() - sg.top()) * dpr));
-	const int physW = static_cast<int>(std::round(globalLogicalRect.width() * dpr));
-	const int physH = static_cast<int>(std::round(globalLogicalRect.height() * dpr));
-	// Qt keeps Windows screen origins in native coordinates even on mixed-DPI desktops.
+	// Qt preserves native screen origins on mixed-DPI Windows desktops.
 	const WinMonitorMatch mon = FindWindowsMonitorForPhysicalPoint(sg.left(), sg.top());
 	if (!mon.found) {
 		ShowToast(QStringLiteral("Не удалось определить монитор для выбранной области"), true);
 		return;
 	}
-
-	OBSScene scene = main->GetCurrentScene();
-	if (!scene)
-		return;
-
-	// Replace existing primary capture source so sources don't pile up
-	OBSSceneItem existing = FindPrimaryCaptureItem();
-	OBSSource captureSource;
-	OBSSceneItem targetItem;
-
-	if (existing) {
-		obs_source_t *src = obs_sceneitem_get_source(existing.Get());
-		if (src && strcmp(obs_source_get_unversioned_id(src), "monitor_capture") == 0) {
-			captureSource = src;
-			targetItem = existing;
-		}
-	}
-
-	if (!captureSource) {
-		const char *latestId = obs_get_latest_input_type_id("monitor_capture");
-		if (!latestId)
-			return;
-		const std::string name = UniqueSourceName("Захват области");
-		OBSSourceAutoRelease created(obs_source_create(latestId, name.c_str(), nullptr, nullptr));
-		if (!created)
-			return;
-		captureSource = created.Get();
-
-		AddSceneItemData addData{captureSource.Get(), nullptr};
-		obs_enter_graphics();
-		obs_scene_atomic_update(scene.Get(), AddSceneItemAtomic, &addData);
-		obs_leave_graphics();
-		targetItem = addData.sceneItem;
-		if (targetItem) {
-			if (existing)
-				obs_sceneitem_remove(existing.Get());
-			obs_sceneitem_set_order(targetItem.Get(), OBS_ORDER_MOVE_BOTTOM);
-		}
-	}
-
-	if (!captureSource || !targetItem)
-		return;
-
-	OBSDataAutoRelease settings = obs_source_get_settings(captureSource.Get());
-	obs_data_set_string(settings.Get(), "monitor_id", mon.deviceId.c_str());
-	obs_data_set_bool(settings.Get(), "capture_cursor", cursorBtn ? cursorBtn->isChecked() : true);
-	obs_source_update(captureSource.Get(), settings.Get());
-
 	const int monW = static_cast<int>(mon.rect.right - mon.rect.left);
 	const int monH = static_cast<int>(mon.rect.bottom - mon.rect.top);
-
-	obs_sceneitem_crop crop{};
-	crop.left = std::clamp(localPhysX, 0, std::max(0, monW - 16));
-	crop.top = std::clamp(localPhysY, 0, std::max(0, monH - 16));
-	crop.right = std::clamp(monW - (crop.left + physW), 0, std::max(0, monW - crop.left - 16));
-	crop.bottom = std::clamp(monH - (crop.top + physH), 0, std::max(0, monH - crop.top - 16));
-	obs_sceneitem_set_crop(targetItem.Get(), &crop);
-
-	// Fit cropped region cleanly inside OBS canvas
-	obs_video_info ovi{};
-	if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
-		vec2 pos{0.0f, 0.0f};
-		vec2 bounds{static_cast<float>(ovi.base_width), static_cast<float>(ovi.base_height)};
-		obs_sceneitem_set_pos(targetItem.Get(), &pos);
-		obs_sceneitem_set_bounds_type(targetItem.Get(), OBS_BOUNDS_SCALE_INNER);
-		obs_sceneitem_set_bounds_alignment(targetItem.Get(), OBS_ALIGN_CENTER);
-		obs_sceneitem_set_bounds(targetItem.Get(), &bounds);
+	const QRect capture = BandicamRegionGeometry::ToPhysical(globalLogicalRect, sg, screen->devicePixelRatio(),
+								 QSize(monW, monH));
+	if (capture.width() < 16 || capture.height() < 16) {
+		ShowToast(QTStr("Recorder.Capture.RegionChanged"), true);
+		return;
 	}
 
-	obs_scene_enum_items(scene.Get(), SelectSingleSceneItem, targetItem.Get());
+	auto candidate = NewCapture("monitor_capture", "Захват области", FindPrimaryCaptureItem());
+	if (!candidate) {
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_string(settings, "monitor_id", mon.deviceId.c_str());
+	obs_data_set_bool(settings, "capture_cursor", !cursorBtn || cursorBtn->isChecked());
+	obs_source_update(candidate, settings);
 
-	lastRegionLogicalRect = globalLogicalRect;
-	if (!regionFrame)
-		regionFrame = new BandicamRegionFrame(nullptr);
-	regionFrame->SetFrameEnabled(showRegionFrame);
-	regionFrame->SetTargetRegion(globalLogicalRect);
-	regionFrame->SetState(BandicamRegionFrame::State::Ready);
-
-	RefreshActiveSourceInfo();
-	ShowToast(QStringLiteral("Выбрана область %1 × %2 px").arg(physW).arg(physH));
-#else
-	Q_UNUSED(globalLogicalRect);
-	Q_UNUSED(screen);
+	auto layout = [&](obs_sceneitem_t *item) {
+		obs_sceneitem_crop crop{capture.x(), capture.y(), monW - capture.x() - capture.width(),
+					monH - capture.y() - capture.height()};
+		obs_sceneitem_set_crop(item, &crop);
+		FitCapture(item);
+		StoreArea(item, globalLogicalRect);
+	};
+	BandicamCapture::Edit edit;
+	if (!edit.Replace(scene, BandicamCapture::Role::Primary, candidate, layout,
+			  [this](obs_scene_t *dest) { ActivateRecorderScene(dest); })) {
+		obs_source_remove(candidate);
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	CommitCaptureEdit(QTStr("Recorder.Capture.Area"), std::move(edit));
+	ShowToast(QStringLiteral("Выбрана область %1 × %2 px").arg(capture.width()).arg(capture.height()));
 #endif
 }
 
-void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool replaceExisting)
+void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode)
 {
-	if (configuringDialogOpen)
+	if (!CanEditCapture()) {
 		return;
-	configuringDialogOpen = true;
-	const auto resetGuard = [this]() { configuringDialogOpen = false; };
-
+	}
 #ifdef _WIN32
 	const char *sourceId = nullptr;
 	const char *baseName = nullptr;
@@ -2380,53 +2442,20 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	}
 
 	if (!IsInputRegistered(sourceId)) {
-		resetGuard();
-		QMessageBox::warning(this, QStringLiteral("Источник недоступен"),
-				     QStringLiteral("Модуль захвата Windows не зарегистрировал выбранный тип источника."));
-		return;
-	}
-
-	const char *latestSourceId = obs_get_latest_input_type_id(sourceId);
-	if (!latestSourceId) {
-		resetGuard();
+		QMessageBox::warning(
+			this, QStringLiteral("Источник недоступен"),
+			QStringLiteral("Модуль захвата Windows не зарегистрировал выбранный тип источника."));
 		return;
 	}
 
 	OBSScene scene = main->GetCurrentScene();
-	if (!scene) {
-		resetGuard();
-		QMessageBox::warning(this, QStringLiteral("Нет активной сцены"),
-				     QStringLiteral("Сначала создайте или выберите сцену OBS."));
+	const auto target = CaptureTarget(scene);
+	auto targetSource = NewCapture(sourceId, baseName, FindPrimaryCaptureItem());
+	if (!targetSource) {
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
 		return;
 	}
-
-	// Reuse existing source if same type, or create new one
-	OBSSceneItem existingItem = FindPrimaryCaptureItem();
-	OBSSource reuseSource;
-	if (existingItem && replaceExisting) {
-		obs_source_t *src = obs_sceneitem_get_source(existingItem.Get());
-		if (src && strcmp(obs_source_get_unversioned_id(src), sourceId) == 0) {
-			reuseSource = src;
-		}
-	}
-
-	OBSSource targetSource = reuseSource;
-	bool createdNew = false;
-	if (!targetSource) {
-		const std::string sourceName = UniqueSourceName(baseName);
-		OBSSourceAutoRelease created(obs_source_create(latestSourceId, sourceName.c_str(), nullptr, nullptr));
-		if (!created) {
-			resetGuard();
-			return;
-		}
-		targetSource = created.Get();
-		createdNew = true;
-	}
-
-	OBSDataAutoRelease sourceSettings = obs_source_get_settings(targetSource.Get());
-	OBSDataAutoRelease originalSettings = obs_data_create();
-	obs_data_apply(originalSettings.Get(), sourceSettings.Get());
-
+	OBSDataAutoRelease sourceSettings = obs_source_get_settings(targetSource);
 	QDialog setupDialog(this);
 	setupDialog.setWindowTitle(mode == CaptureMode::Screen   ? QStringLiteral("Настройка захвата экрана")
 				   : mode == CaptureMode::Game   ? QStringLiteral("Настройка игрового режима")
@@ -2435,10 +2464,10 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	setupDialog.resize(560, 420);
 	auto *setupLayout = new QVBoxLayout(&setupDialog);
 	auto *setupLabel = new QLabel(
-		mode == CaptureMode::Screen
-			? QStringLiteral("Выберите монитор для полноэкранной записи.")
+		mode == CaptureMode::Screen ? QStringLiteral("Выберите монитор для полноэкранной записи.")
 		: mode == CaptureMode::Game
-			? QStringLiteral("Выберите режим захвата игры (любое полноэкранное приложение или конкретное окно).")
+			? QStringLiteral(
+				  "Выберите режим захвата игры (любое полноэкранное приложение или конкретное окно).")
 			: QStringLiteral("Выберите окно приложения, которое нужно записать."),
 		&setupDialog);
 	setupLabel->setWordWrap(true);
@@ -2456,174 +2485,129 @@ void BandicamRecorderWidget::ConfigureOrAddCaptureSource(CaptureMode mode, bool 
 	setupLayout->addWidget(properties, 1);
 	setupLayout->addWidget(setupButtons);
 
+	configuringDialogOpen = true;
 	const int execResult = setupDialog.exec();
-	resetGuard();
-	if (execResult != QDialog::Accepted) {
-		obs_source_reset_settings(targetSource.Get(), originalSettings.Get());
-		if (createdNew)
-			obs_source_remove(targetSource.Get());
+	configuringDialogOpen = false;
+	if (execResult != QDialog::Accepted || !CanEditCapture() || CaptureTarget(main->GetCurrentScene()) != target) {
+		obs_source_remove(targetSource);
 		RefreshActiveSourceInfo();
 		return;
 	}
-	if (properties->DeferUpdate())
+	if (properties->DeferUpdate()) {
 		properties->UpdateSettings();
-
-	OBSSceneItem sceneItem = existingItem;
-	if (createdNew) {
-		AddSceneItemData addData{targetSource.Get(), nullptr};
-		obs_enter_graphics();
-		obs_scene_atomic_update(scene.Get(), AddSceneItemAtomic, &addData);
-		obs_leave_graphics();
-		sceneItem = addData.sceneItem;
-		if (!sceneItem) {
-			ShowToast(QStringLiteral("Не удалось добавить источник захвата"), true);
-			return;
-		}
-		if (replaceExisting && existingItem)
-			obs_sceneitem_remove(existingItem.Get());
-		obs_sceneitem_set_order(sceneItem.Get(), OBS_ORDER_MOVE_BOTTOM);
 	}
 
-	if (sceneItem) {
-		// Clear any previous area crop and fit cleanly to canvas
-		obs_sceneitem_crop zeroCrop{0, 0, 0, 0};
-		obs_sceneitem_set_crop(sceneItem.Get(), &zeroCrop);
-		obs_video_info ovi{};
-		if (obs_get_video_info(&ovi) && ovi.base_width > 0 && ovi.base_height > 0) {
-			vec2 pos{0.0f, 0.0f};
-			vec2 bounds{static_cast<float>(ovi.base_width), static_cast<float>(ovi.base_height)};
-			obs_sceneitem_set_pos(sceneItem.Get(), &pos);
-			obs_sceneitem_set_bounds_type(sceneItem.Get(), OBS_BOUNDS_SCALE_INNER);
-			obs_sceneitem_set_bounds_alignment(sceneItem.Get(), OBS_ALIGN_CENTER);
-			obs_sceneitem_set_bounds(sceneItem.Get(), &bounds);
-		}
-		obs_scene_enum_items(scene.Get(), SelectSingleSceneItem, sceneItem.Get());
+	const bool windowRequired = mode == CaptureMode::Window ||
+				    (mode == CaptureMode::Game &&
+				     strcmp(obs_data_get_string(sourceSettings, "capture_mode"), "window") == 0);
+	if ((mode == CaptureMode::Screen && !SelectedMonitor(sourceSettings)) ||
+	    (windowRequired && !*obs_data_get_string(sourceSettings, "window"))) {
+		obs_source_remove(targetSource);
+		ShowToast(QTStr("Recorder.Capture.Select"), true);
+		return;
 	}
 
-	RefreshActiveSourceInfo();
-	UpdateCursorButtonState();
+	BandicamCapture::Edit edit;
+	if (!edit.Replace(scene, BandicamCapture::Role::Primary, targetSource, FitCapture,
+			  [this](obs_scene_t *dest) { ActivateRecorderScene(dest); })) {
+		obs_source_remove(targetSource);
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	CommitCaptureEdit(QTStr("Recorder.Capture.Configure"), std::move(edit));
 	ShowToast(QStringLiteral("Источник захвата готов"));
 #else
 	Q_UNUSED(mode);
-	Q_UNUSED(replaceExisting);
-	resetGuard();
-	main->ui->actionAddSource->trigger();
+	ShowToast(QTStr("Recorder.Capture.WindowsOnly"), true);
 #endif
 }
 
 void BandicamRecorderWidget::ConfigureCurrentPrimarySource()
 {
-	OBSSceneItem item = FindPrimaryCaptureItem();
-	if (!item) {
-		SelectCaptureMode(currentCaptureMode, true);
-		return;
-	}
-	obs_source_t *src = obs_sceneitem_get_source(item.Get());
-	if (src) {
-		main->CreatePropertiesWindow(src);
+	RefreshActiveSourceInfo();
+	if (currentCaptureMode == CaptureMode::Area) {
+		StartRegionSelection();
+	} else {
+		ConfigureOrAddCaptureSource(currentCaptureMode);
 	}
 }
 
 void BandicamRecorderWidget::RemovePrimaryCaptureSource()
 {
-	OBSScene scene;
-	OBSSceneItem item = FindPrimaryCaptureItem(&scene);
-	if (!item)
+	if (!CanEditCapture()) {
 		return;
-
-	const OBSData undo = main->BackupScene(scene.Get());
-	obs_sceneitem_remove(item.Get());
-	main->CreateSceneUndoRedoAction(QStringLiteral("Удаление источника захвата"), undo, main->BackupScene(scene.Get()));
-	if (regionFrame)
-		regionFrame->hide();
-	lastRegionLogicalRect = QRect();
-	RefreshActiveSourceInfo();
+	}
+	BandicamCapture::Edit edit;
+	if (!edit.Replace(main->GetCurrentScene(), BandicamCapture::Role::Primary, nullptr, {},
+			  [this](obs_scene_t *dest) { ActivateRecorderScene(dest); })) {
+		ShowToast(QTStr("Recorder.Capture.Changed"), true);
+		return;
+	}
+	CommitCaptureEdit(QTStr("Recorder.Capture.Remove"), std::move(edit));
 	ShowToast(QStringLiteral("Источник захвата удалён"));
 }
 
 bool BandicamRecorderWidget::EnsureCaptureSourceBeforeRecording()
 {
-	OBSScene scene = main->GetCurrentScene();
-	if (!scene) {
-		ShowToast(QStringLiteral("Сначала создайте или выберите сцену OBS"), true);
+	if (shuttingDown || configuringDialogOpen || regionSelectionActive) {
+		return false;
+	}
+	RefreshActiveSourceInfo();
+	OBSScene scene;
+	OBSSceneItem item = FindPrimaryCaptureItem(&scene);
+	if (!item || !obs_sceneitem_visible(item)) {
+		ShowToast(QTStr("Recorder.Capture.Select"), true);
 		return false;
 	}
 
-	bool hasVideoSource = false;
-	obs_scene_enum_items(
-		scene.Get(),
-		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
-			if (!obs_sceneitem_visible(item))
-				return true;
-			obs_source_t *src = obs_sceneitem_get_source(item);
-			if (src && (obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO) != 0) {
-				*static_cast<bool *>(param) = true;
-				return false;
-			}
-			return true;
-		},
-		&hasVideoSource);
-
-	if (hasVideoSource)
-		return true;
-
-#ifdef _WIN32
-	if (IsInputRegistered("monitor_capture")) {
-		const auto answer = QMessageBox::question(
-			this, QStringLiteral("Нет источника захвата"),
-			QStringLiteral("В сцене пока не выбран экран, окно или игра — видео запишется чёрным.\n\n"
-				       "Автоматически добавить захват основного экрана и начать запись?"),
-			QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-		if (answer == QMessageBox::Yes) {
-			const char *latestId = obs_get_latest_input_type_id("monitor_capture");
-			QScreen *screen = QGuiApplication::primaryScreen();
-			const WinMonitorMatch monitor =
-				screen ? FindWindowsMonitorForPhysicalPoint(screen->geometry().left(), screen->geometry().top())
-				       : WinMonitorMatch{};
-			if (latestId && monitor.found) {
-				OBSDataAutoRelease settings = obs_data_create();
-				obs_data_set_string(settings, "monitor_id", monitor.deviceId.c_str());
-				const std::string name = UniqueSourceName("Захват экрана");
-				OBSSourceAutoRelease src(obs_source_create(latestId, name.c_str(), settings, nullptr));
-				if (src) {
-					AddSceneItemData addData{src.Get(), nullptr};
-					obs_enter_graphics();
-					obs_scene_atomic_update(scene.Get(), AddSceneItemAtomic, &addData);
-					obs_leave_graphics();
-					if (addData.sceneItem) {
-						obs_video_info ovi{};
-						if (obs_get_video_info(&ovi) && ovi.base_width > 0) {
-							vec2 bounds{static_cast<float>(ovi.base_width),
-								    static_cast<float>(ovi.base_height)};
-							obs_sceneitem_set_bounds_type(addData.sceneItem,
-										      OBS_BOUNDS_SCALE_INNER);
-							obs_sceneitem_set_bounds_alignment(addData.sceneItem,
-											   OBS_ALIGN_CENTER);
-							obs_sceneitem_set_bounds(addData.sceneItem, &bounds);
-						}
-					}
-					if (addData.sceneItem) {
-						RefreshActiveSourceInfo();
-						return true;
-					}
-				}
-			}
-			ShowToast(QStringLiteral("Не удалось добавить захват основного экрана"), true);
-		}
+	// Check the actual program output, not merely a visible preview or PiP.
+	OBSSourceAutoRelease output = obs_get_output_source(0);
+	OBSSourceAutoRelease program;
+	if (output && obs_source_get_type(output) == OBS_SOURCE_TYPE_TRANSITION) {
+		program = obs_transition_get_active_source(output);
+	} else if (output) {
+		program = obs_source_get_ref(output);
+	}
+	auto *src = obs_sceneitem_get_source(item);
+	if (!program || program.Get() != obs_scene_get_source(scene) || main->IsPreviewProgramMode() ||
+	    !IsCaptureSourceId(obs_source_get_unversioned_id(src)) || !obs_source_active(src) ||
+	    obs_source_removed(src) || !obs_source_enabled(src)) {
+		ShowToast(QTStr("Recorder.Capture.NotReady"), true);
 		return false;
+	}
+#ifdef _WIN32
+	if (strcmp(obs_source_get_unversioned_id(src), "monitor_capture") == 0) {
+		OBSDataAutoRelease settings = obs_source_get_settings(src);
+		auto *screen = SelectedMonitor(settings);
+		if (!screen ||
+		    (currentCaptureMode == CaptureMode::Area && !AreaMatches(item, lastRegionLogicalRect, screen))) {
+			ShowToast(QTStr("Recorder.Capture.RegionChanged"), true);
+			return false;
+		}
 	}
 #endif
-	const auto answer = QMessageBox::question(
-		this, QStringLiteral("Нет источника видео"),
-		QStringLiteral("В сцене нет видимого источника видео. Начать запись?"),
-		QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-	return answer == QMessageBox::Yes;
+	if (!obs_source_get_width(src) || !obs_source_get_height(src)) {
+		ShowToast(QTStr("Recorder.Capture.NotReady"), true);
+		return false;
+	}
+	return true;
 }
 
 void BandicamRecorderWidget::RefreshActiveSourceInfo()
 {
+	if (shuttingDown) {
+		return;
+	}
+	UpdateWebcamButtonState();
+	UpdateCursorButtonState();
 	OBSSceneItem item = FindPrimaryCaptureItem();
 	if (!item) {
+		if (regionFrame) {
+			regionFrame->SetFrameEnabled(false);
+		}
+		lastRegionLogicalRect = {};
+		currentCaptureMode = CaptureMode::Screen;
+		SyncModeButtons(false);
 		activeSourceTitleLabel->setText(QStringLiteral("Источник захвата не выбран"));
 		activeSourceDetailLabel->setText(QStringLiteral(
 			"Нажмите на любую карточку выше (Область, Экран, Игра или Окно), чтобы начать."));
@@ -2642,10 +2626,18 @@ void BandicamRecorderWidget::RefreshActiveSourceInfo()
 	obs_sceneitem_get_crop(item.Get(), &crop);
 	const bool isCropped = (crop.left > 0 || crop.top > 0 || crop.right > 0 || crop.bottom > 0);
 
+	lastRegionLogicalRect = StoredArea(item);
+	const bool isArea = lastRegionLogicalRect.isValid() || isCropped;
+	OBSDataAutoRelease settings = obs_source_get_settings(src);
 	QString typeLabel;
 	if (strcmp(unvId, "monitor_capture") == 0) {
-		currentCaptureMode = isCropped ? CaptureMode::Area : CaptureMode::Screen;
-		typeLabel = isCropped ? QStringLiteral("Прямоугольная область экрана") : QStringLiteral("Полный экран");
+		currentCaptureMode = isArea ? CaptureMode::Area : CaptureMode::Screen;
+		typeLabel = isArea ? QStringLiteral("Прямоугольная область экрана") : QStringLiteral("Полный экран");
+#ifdef _WIN32
+		if (auto *screen = SelectedMonitor(settings)) {
+			typeLabel += QStringLiteral(" · ") + screen->name();
+		}
+#endif
 	} else if (strcmp(unvId, "game_capture") == 0) {
 		currentCaptureMode = CaptureMode::Game;
 		typeLabel = QStringLiteral("Игровой режим");
@@ -2656,29 +2648,39 @@ void BandicamRecorderWidget::RefreshActiveSourceInfo()
 		typeLabel = QStringLiteral("Источник видео");
 	}
 
-	auto syncChecked = [this](QPushButton *btn, CaptureMode m) {
-		if (!btn)
-			return;
-		QSignalBlocker b(btn);
-		btn->setChecked(currentCaptureMode == m);
-	};
-	syncChecked(modeAreaBtn, CaptureMode::Area);
-	syncChecked(modeScreenBtn, CaptureMode::Screen);
-	syncChecked(modeGameBtn, CaptureMode::Game);
-	syncChecked(modeWindowBtn, CaptureMode::Window);
-	syncChecked(cardAreaBtn, CaptureMode::Area);
-	syncChecked(cardScreenBtn, CaptureMode::Screen);
-	syncChecked(cardGameBtn, CaptureMode::Game);
-	syncChecked(cardWindowBtn, CaptureMode::Window);
+	SyncModeButtons(true);
+	if (currentCaptureMode == CaptureMode::Window ||
+	    (currentCaptureMode == CaptureMode::Game &&
+	     strcmp(obs_data_get_string(settings, "capture_mode"), "window") == 0)) {
+		typeLabel += QStringLiteral(" · ") +
+			     QString::fromUtf8(obs_data_get_string(settings, "window")).section(':', 0, 0);
+	}
 
+	bool frameAllowed = currentCaptureMode == CaptureMode::Area && lastRegionLogicalRect.isValid() &&
+			    showRegionFrame && !regionSelectionActive && !IsStudioMode() && obs_sceneitem_visible(item);
+#ifdef _WIN32
+	frameAllowed = frameAllowed && AreaMatches(item, lastRegionLogicalRect, SelectedMonitor(settings));
+#endif
+	if (frameAllowed && !regionFrame) {
+		regionFrame = new BandicamRegionFrame(nullptr);
+	}
+	if (regionFrame) {
+		if (frameAllowed && regionFrame->TargetRegion() != lastRegionLogicalRect) {
+			regionFrame->SetTargetRegion(lastRegionLogicalRect);
+		}
+		if (regionFrame->IsFrameEnabled() != frameAllowed || (frameAllowed && !regionFrame->isVisible())) {
+			regionFrame->SetFrameEnabled(frameAllowed);
+		}
+	}
+
+	activeSourceTitleLabel->setTextFormat(Qt::PlainText);
 	activeSourceTitleLabel->setText(name + QStringLiteral("  •  ") + typeLabel);
 	if (isCropped) {
-		activeSourceDetailLabel->setText(
-			QStringLiteral("Обрезка: слева %1, сверху %2, справа %3, снизу %4 px")
-				.arg(crop.left)
-				.arg(crop.top)
-				.arg(crop.right)
-				.arg(crop.bottom));
+		activeSourceDetailLabel->setText(QStringLiteral("Обрезка: слева %1, сверху %2, справа %3, снизу %4 px")
+							 .arg(crop.left)
+							 .arg(crop.top)
+							 .arg(crop.right)
+							 .arg(crop.bottom));
 	} else {
 		activeSourceDetailLabel->setText(
 			QStringLiteral("Готов к записи. Нажмите «Настроить», чтобы сменить монитор или окно."));
@@ -2687,7 +2689,14 @@ void BandicamRecorderWidget::RefreshActiveSourceInfo()
 	configureSourceBtn->setText(QStringLiteral("Настроить"));
 	clearSourceBtn->setEnabled(true);
 	reselectRegionBtn->setVisible(currentCaptureMode == CaptureMode::Area);
-	footerSourceLabel->setText(QStringLiteral("Источник: %1").arg(name));
+	footerSourceLabel->setTextFormat(Qt::PlainText);
+	footerSourceLabel->setText(QStringLiteral("Источник: %1").arg(typeLabel));
+	obs_video_info info{};
+	if (obs_get_video_info(&info) && info.output_width && info.output_height) {
+		activeSourceDetailLabel->setText(
+			activeSourceDetailLabel->text() +
+			QTStr("Recorder.Capture.Output").arg(info.output_width).arg(info.output_height));
+	}
 }
 
 void BandicamRecorderWidget::OnRecordingStarted()

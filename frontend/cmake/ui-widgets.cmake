@@ -12,6 +12,8 @@ target_sources(
   PRIVATE
     widgets/AudioMixer.cpp
     widgets/AudioMixer.hpp
+    widgets/BandicamCapture.cpp
+    widgets/BandicamCapture.hpp
     widgets/BandicamRecorderWidget.cpp
     widgets/BandicamRecorderWidget.hpp
     widgets/BandicamRegionOverlay.cpp
@@ -64,3 +66,9 @@ target_sources(
     widgets/StatusBarWidget.cpp
     widgets/StatusBarWidget.hpp
 )
+
+if(BUILD_TESTING AND OS_WINDOWS)
+  add_executable(recorder-capture-test tests/recorder-capture.cpp widgets/BandicamCapture.cpp)
+  target_link_libraries(recorder-capture-test PRIVATE OBS::libobs)
+  add_test(NAME recorder-capture-test COMMAND recorder-capture-test)
+endif()
