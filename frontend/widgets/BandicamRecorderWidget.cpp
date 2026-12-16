@@ -66,6 +66,7 @@
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -3518,6 +3519,14 @@ void BandicamRecorderWidget::UpdateFooterStatus()
 
 void BandicamRecorderWidget::ShowToast(const QString &message, bool isError)
 {
+	if (isError && currentViewMode != ViewMode::Bandicam) {
+		auto *anchor = IsStudioMode() ? studioRecordBtn : recordBtn;
+		if (anchor && anchor->isVisible()) {
+			QToolTip::showText(anchor->mapToGlobal(QPoint(0, anchor->height())),
+					   message.toHtmlEscaped(), anchor, QRect(), 3500);
+			return;
+		}
+	}
 	if (!footerToastLabel)
 		return;
 	footerToastLabel->setStyleSheet(isError ? QStringLiteral("color: #f87171; font-size: 12px; font-weight: 600;")
