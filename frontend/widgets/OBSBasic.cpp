@@ -833,15 +833,17 @@ bool OBSBasic::InitBasicConfig()
 		} else {
 			// Only seed a workspace on a genuinely new, isolated portable installation.
 			config_t *user = App()->GetUserConfig();
-			const bool newPortable = profiles.empty() && App()->IsPortableMode() &&
-						 !config_get_bool(user, "General", "FirstRun") &&
-						 !config_has_user_value(App()->GetAppConfig(), "General", "LastVersion") &&
-						 !config_has_user_value(user, "BandicamUI", "AlwaysStartBandicam") &&
-						 !config_has_user_value(user, "BandicamUI", "ViewMode");
+			const bool newPortable =
+				profiles.empty() && App()->IsPortableMode() &&
+				!config_get_bool(user, "General", "FirstRun") &&
+				!config_has_user_value(App()->GetAppConfig(), "General", "LastVersion") &&
+				!config_has_user_value(user, "BandicamUI", "AlwaysStartBandicam") &&
+				!config_has_user_value(user, "BandicamUI", "ViewMode");
 			const OBSProfile &newProfile = CreateProfile(currentProfileName);
 			ActivateProfile(newProfile);
-			if (bandicamWidget && newPortable)
+			if (bandicamWidget && newPortable) {
 				config_set_string(user, "BandicamUI", "ViewMode", "bandicam");
+			}
 		}
 	} catch (const std::logic_error &) {
 		OBSErrorBox(NULL, "Failed to open basic.ini: %d", -1);
@@ -1825,7 +1827,8 @@ void OBSBasic::saveAll()
 	config_set_int(App()->GetAppConfig(), "General", "LastVersion", LIBOBS_API_VER);
 	config_save_safe(App()->GetAppConfig(), "tmp", nullptr);
 
-	const bool studioPreview = bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState()
+	const bool studioPreview = bandicamWidget && !bandicamWidget->IsStudioMode() &&
+						   bandicamWidget->HasSavedStudioState()
 					   ? bandicamWidget->SavedStudioPreviewEnabled()
 					   : previewEnabled;
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled", studioPreview);

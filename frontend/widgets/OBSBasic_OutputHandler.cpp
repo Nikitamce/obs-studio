@@ -35,7 +35,7 @@ void OBSBasic::ResetOutputs()
 	     setupStreamingGuard.wait_for(std::chrono::seconds{0}) == std::future_status::ready)) {
 		outputHandler.reset();
 		std::unique_ptr<BasicOutputHandler> handler(advOut ? CreateAdvancedOutputHandler(this)
-								 : CreateSimpleOutputHandler(this));
+								   : CreateSimpleOutputHandler(this));
 		InstallOutputHandler(std::move(handler));
 	} else {
 		outputHandler->Update();
@@ -46,8 +46,9 @@ void OBSBasic::InstallOutputHandler(std::unique_ptr<BasicOutputHandler> handler)
 {
 	outputHandler = std::move(handler);
 	emit ReplayBufEnabled(outputHandler->replayBuffer);
-	if (sysTrayReplayBuffer)
+	if (sysTrayReplayBuffer) {
 		sysTrayReplayBuffer->setEnabled(!!outputHandler->replayBuffer);
+	}
 	UpdateIsRecordingPausable();
 }
 

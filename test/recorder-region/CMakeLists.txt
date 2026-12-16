@@ -4,7 +4,10 @@
 cmake_minimum_required(VERSION 3.22)
 project(recorder-region-tests LANGUAGES CXX)
 if(WIN32)
-  message(FATAL_ERROR "Run this offscreen suite on Linux. Native WinAPI capture exclusion requires the OBS Windows app.")
+  message(
+    FATAL_ERROR
+    "Run this offscreen suite on Linux. Native WinAPI capture exclusion requires the OBS Windows app."
+  )
 endif()
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Test)
 set(CMAKE_AUTOMOC ON)
