@@ -72,7 +72,8 @@ public:
 	explicit BandicamRecorderWidget(OBSBasic *mainWindow, QWidget *parent = nullptr);
 	~BandicamRecorderWidget() override;
 
-	void InitializeAfterOBSReady();
+	static ViewMode StartupMode();
+	void InitializeAfterOBSReady(ViewMode initialMode);
 	void PrepareShutdown();
 
 	ViewMode CurrentViewMode() const { return currentViewMode; }
@@ -88,6 +89,7 @@ public:
 	bool HasSavedStudioState() const { return studioStateSaved; }
 	QByteArray SavedStudioDockState() const { return studioDockState; }
 	QByteArray SavedStudioGeometry() const { return studioGeometry; }
+	bool SavedStudioPreviewEnabled() const { return studioPreviewEnabled; }
 
 public slots:
 	void OnRecordingStarted();
@@ -154,7 +156,7 @@ private:
 	bool configuringDialogOpen = false;
 	bool regionSelectionActive = false;
 
-	ViewMode currentViewMode = ViewMode::Bandicam;
+	ViewMode currentViewMode = ViewMode::Studio;
 	CaptureMode currentCaptureMode = CaptureMode::Screen;
 	bool previewVisibleInRecorder = false;
 	bool showRegionFrame = true;
@@ -169,6 +171,12 @@ private:
 	bool studioStateSaved = false;
 	QByteArray studioDockState;
 	QByteArray studioGeometry;
+	QSize studioMinimumSize;
+	bool studioPreviewEnabled = true;
+	bool studioMenuVisible = true;
+	bool studioStatusVisible = true;
+	bool studioCanvasVisible = true;
+	bool studioContextVisible = true;
 	QSize bandicamSavedSize;
 	bool hasBandicamSavedSize = false;
 

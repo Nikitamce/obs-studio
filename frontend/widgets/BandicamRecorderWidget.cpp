@@ -12,6 +12,7 @@
 #include <properties-view.hpp>
 #include <utility/ScreenshotObj.hpp>
 #include <qt-wrappers.hpp>
+#include <utility/FFmpegCodec.hpp>
 #include <utility/platform.hpp>
 
 #include <util/platform.h>
@@ -69,8 +70,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <future>
 #include <memory>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -80,6 +84,7 @@
 #endif
 
 extern bool EncoderAvailable(const char *encoder);
+extern const char *get_simple_output_encoder(const char *encoder);
 
 namespace {
 
@@ -836,7 +841,12 @@ void BandicamRecorderWidget::BuildUi()
 	root->addWidget(bodyWidget, 1);
 	root->addWidget(footerWidget);
 
-	studioStripWidget->setVisible(false);
+	// Native geometry and docks are restored before InitializeAfterOBSReady().
+	// Do not let the recorder body inflate the Studio minimum size at startup.
+	topBarWidget->hide();
+	bodyWidget->hide();
+	footerWidget->hide();
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
 QWidget *BandicamRecorderWidget::BuildTopBar()
@@ -1646,28 +1656,30 @@ QWidget *BandicamRecorderWidget::BuildFooterBar()
 	return footer;
 }
 
-void BandicamRecorderWidget::InitializeAfterOBSReady()
+BandicamRecorderWidget::ViewMode BandicamRecorderWidget::StartupMode()
+{
+	config_t *user = App()->GetUserConfig();
+	const char *saved = config_get_string(user, kConfigSection, "ViewMode");
+	if (config_get_bool(user, kConfigSection, "AlwaysStartBandicam") || (saved && strcmp(saved, "bandicam") == 0))
+		return ViewMode::Bandicam;
+	if (saved && strcmp(saved, "mini") == 0)
+		return ViewMode::Mini;
+	return ViewMode::Studio;
+}
+
+void BandicamRecorderWidget::InitializeAfterOBSReady(ViewMode initialMode)
 {
 	if (initialized)
 		return;
 	initialized = true;
 
 	config_t *userCfg = App()->GetUserConfig();
-	config_set_default_bool(userCfg, kConfigSection, "AlwaysStartBandicam", true);
 	config_set_default_bool(userCfg, kConfigSection, "PreviewVisible", false);
 	config_set_default_bool(userCfg, kConfigSection, "ShowRegionFrame", true);
 	config_set_default_bool(userCfg, kConfigSection, "MinimizeOnRecord", false);
 	config_set_default_bool(userCfg, kConfigSection, "AutoStopEnabled", false);
 	config_set_default_int(userCfg, kConfigSection, "AutoStopType", 0);
 	config_set_default_int(userCfg, kConfigSection, "AutoStopValue", 30);
-	config_set_default_string(userCfg, kConfigSection, "ViewMode", "bandicam");
-
-	// Default HideOBSWindowsFromCapture = true on fresh portable Bandicam setup for mirror-free screen capture
-	if (!config_has_user_value(userCfg, "BasicWindow", "HideOBSWindowsFromCapture")) {
-		config_set_bool(userCfg, "BasicWindow", "HideOBSWindowsFromCapture", true);
-		if (QWindow *win = main->windowHandle())
-			main->SetDisplayAffinity(win);
-	}
 
 	previewVisibleInRecorder = config_get_bool(userCfg, kConfigSection, "PreviewVisible");
 	showRegionFrame = config_get_bool(userCfg, kConfigSection, "ShowRegionFrame");
@@ -1675,22 +1687,6 @@ void BandicamRecorderWidget::InitializeAfterOBSReady()
 	autoStopEnabled = config_get_bool(userCfg, kConfigSection, "AutoStopEnabled");
 	autoStopType = static_cast<int>(config_get_int(userCfg, kConfigSection, "AutoStopType"));
 	autoStopValue = std::max(1, static_cast<int>(config_get_int(userCfg, kConfigSection, "AutoStopValue")));
-
-	const bool alwaysBandicam = config_get_bool(userCfg, kConfigSection, "AlwaysStartBandicam");
-	const char *savedMode = config_get_string(userCfg, kConfigSection, "ViewMode");
-
-	ViewMode initialMode = ViewMode::Bandicam;
-	if (!alwaysBandicam && savedMode) {
-		if (strcmp(savedMode, "studio") == 0)
-			initialMode = ViewMode::Studio;
-		else if (strcmp(savedMode, "mini") == 0)
-			initialMode = ViewMode::Mini;
-	}
-
-	// Capture initial OBS Studio dock layout and geometry BEFORE we hide docks for Bandicam mode
-	studioDockState = main->saveState();
-	studioGeometry = main->saveGeometry();
-	studioStateSaved = true;
 
 	{
 		QSignalBlocker b(navPreviewBtn);
@@ -1739,6 +1735,13 @@ void BandicamRecorderWidget::SetViewMode(ViewMode mode, bool savePreference)
 	if (previousMode == ViewMode::Studio && mode != ViewMode::Studio) {
 		studioDockState = main->saveState();
 		studioGeometry = main->saveGeometry();
+		studioMinimumSize = main->minimumSize();
+		studioPreviewEnabled = main->previewEnabled;
+		// isVisible() would report false for all children on a start hidden in the tray.
+		studioMenuVisible = !main->ui->menubar->isHidden();
+		studioStatusVisible = !main->ui->statusbar->isHidden();
+		studioCanvasVisible = !main->ui->canvasEditor->isHidden();
+		studioContextVisible = !main->ui->contextContainer->isHidden();
 		studioStateSaved = true;
 	}
 	// Save Bandicam window size when leaving Bandicam mode (if not maximized)
@@ -1767,18 +1770,24 @@ void BandicamRecorderWidget::SetViewMode(ViewMode mode, bool savePreference)
 		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 		bodyWidget->setMaximumHeight(QWIDGETSIZE_MAX);
 		main->ui->bandicamHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-		main->ui->menubar->setVisible(true);
-		main->ui->statusbar->setVisible(true);
-		main->ui->canvasEditor->setVisible(true);
-		main->ui->contextContainer->setVisible(true);
 		if (studioStateSaved) {
+			main->ui->menubar->setVisible(studioMenuVisible);
+			main->ui->statusbar->setVisible(studioStatusVisible);
+			main->ui->canvasEditor->setVisible(studioCanvasVisible);
+			main->ui->contextContainer->setVisible(studioContextVisible);
+			main->previewEnabled = studioPreviewEnabled;
+			// Never toggle native Studio Mode or replace its live program scene.
+			main->EnablePreviewDisplay(studioPreviewEnabled || main->IsPreviewProgramMode());
+			main->setMinimumSize(studioMinimumSize);
 			main->restoreGeometry(studioGeometry);
 			main->restoreState(studioDockState);
+			studioStateSaved = false;
 		}
 		if (regionFrame)
 			regionFrame->hide();
 	} else {
-		for (QDockWidget *dock : main->findChildren<QDockWidget *>())
+		// Only hide docks tracked by this QMainWindow, not nested plugin windows.
+		for (QDockWidget *dock : main->findChildren<QDockWidget *>(QString(), Qt::FindDirectChildrenOnly))
 			dock->hide();
 		main->ui->menubar->setVisible(false);
 		main->ui->statusbar->setVisible(false);
@@ -1802,9 +1811,13 @@ void BandicamRecorderWidget::SetViewMode(ViewMode mode, bool savePreference)
 		main->previewEnabled = showPreview;
 		main->EnablePreviewDisplay(showPreview);
 
+		if (isMini)
+			main->setMinimumHeight(0);
+		else if (previousMode == ViewMode::Mini && studioStateSaved)
+			main->setMinimumSize(studioMinimumSize);
+
 		if (!main->isMaximized()) {
 			if (isMini) {
-				main->setMinimumHeight(0);
 				main->resize(std::max(main->width(), 920), topBarWidget->sizeHint().height() + 16);
 			} else if (showPreview) {
 				main->resize(std::max(main->width(), 980), 820);
@@ -2899,22 +2912,26 @@ void BandicamRecorderWidget::LoadVideoPageFromConfig(bool forceRecordingInactive
 	encoderCombo->addItem(QStringLiteral("Программный (x264)"), QStringLiteral(SIMPLE_ENCODER_X264));
 	encoderCombo->addItem(QStringLiteral("Программный (x264, низкая нагрузка CPU)"),
 			      QStringLiteral(SIMPLE_ENCODER_X264_LOWCPU));
-	if (EncoderAvailable("ffmpeg_nvenc"))
+	if (EncoderAvailable(get_simple_output_encoder(SIMPLE_ENCODER_NVENC)))
 		encoderCombo->addItem(QStringLiteral("NVIDIA NVENC H.264 (GPU — рекомендуется)"),
 				      QStringLiteral(SIMPLE_ENCODER_NVENC));
-	if (EncoderAvailable("ffmpeg_hevc_nvenc"))
+#ifdef ENABLE_HEVC
+	if (EncoderAvailable(get_simple_output_encoder(SIMPLE_ENCODER_NVENC_HEVC)))
 		encoderCombo->addItem(QStringLiteral("NVIDIA NVENC HEVC / H.265 (GPU)"),
 				      QStringLiteral(SIMPLE_ENCODER_NVENC_HEVC));
+#endif
 	if (EncoderAvailable("obs_nvenc_av1_tex"))
 		encoderCombo->addItem(QStringLiteral("NVIDIA NVENC AV1 (GPU)"),
 				      QStringLiteral(SIMPLE_ENCODER_NVENC_AV1));
 	if (EncoderAvailable("h264_texture_amf"))
 		encoderCombo->addItem(QStringLiteral("AMD HW H.264 (GPU)"), QStringLiteral(SIMPLE_ENCODER_AMD));
+#ifdef ENABLE_HEVC
 	if (EncoderAvailable("h265_texture_amf"))
 		encoderCombo->addItem(QStringLiteral("AMD HW HEVC (GPU)"), QStringLiteral(SIMPLE_ENCODER_AMD_HEVC));
+#endif
 	if (EncoderAvailable("av1_texture_amf"))
 		encoderCombo->addItem(QStringLiteral("AMD HW AV1 (GPU)"), QStringLiteral(SIMPLE_ENCODER_AMD_AV1));
-	if (EncoderAvailable("obs_qsv11"))
+	if (EncoderAvailable(get_simple_output_encoder(SIMPLE_ENCODER_QSV)))
 		encoderCombo->addItem(QStringLiteral("Intel QuickSync H.264 (GPU)"), QStringLiteral(SIMPLE_ENCODER_QSV));
 	if (EncoderAvailable("obs_qsv11_av1"))
 		encoderCombo->addItem(QStringLiteral("Intel QuickSync AV1 (GPU)"),
@@ -2929,7 +2946,11 @@ void BandicamRecorderWidget::LoadVideoPageFromConfig(bool forceRecordingInactive
 	selectByData(formatCombo, fmt ? QString::fromUtf8(fmt) : QStringLiteral("hybrid_mp4"));
 
 	const char *qual = config_get_string(cfg, "SimpleOutput", "RecQuality");
-	selectByData(qualityCombo, qual ? QString::fromUtf8(qual) : QStringLiteral("Small"));
+	selectByData(qualityCombo, qual ? QString::fromUtf8(qual) : QStringLiteral("Stream"));
+	const auto quality = qualityCombo->currentData().toString();
+	encoderCombo->setEnabled(!advanced && quality != QStringLiteral("Stream") &&
+				 quality != QStringLiteral("Lossless"));
+	formatCombo->setEnabled(!advanced && quality != QStringLiteral("Lossless"));
 
 	const char *enc = config_get_string(cfg, "SimpleOutput", "RecEncoder");
 	selectByData(encoderCombo, enc ? QString::fromUtf8(enc) : QStringLiteral(SIMPLE_ENCODER_X264));
@@ -2938,7 +2959,7 @@ void BandicamRecorderWidget::LoadVideoPageFromConfig(bool forceRecordingInactive
 	const uint32_t outH = static_cast<uint32_t>(config_get_uint(cfg, "Video", "OutputCY"));
 	const uint32_t baseW = static_cast<uint32_t>(config_get_uint(cfg, "Video", "BaseCX"));
 	const uint32_t baseH = static_cast<uint32_t>(config_get_uint(cfg, "Video", "BaseCY"));
-	if (outW == baseW && outH == baseH)
+	if ((outW == baseW && outH == baseH) || (outW == (baseW & ~3U) && outH == (baseH & ~1U)))
 		selectByData(resolutionCombo, QStringLiteral("native"));
 	else
 		selectByData(resolutionCombo, QStringLiteral("%1x%2").arg(outW).arg(outH));
@@ -2953,54 +2974,151 @@ void BandicamRecorderWidget::LoadVideoPageFromConfig(bool forceRecordingInactive
 	UpdateFooterStatus();
 }
 
+static bool CompatibleRecorderOutput(config_t *cfg)
+{
+	const char *quality = config_get_string(cfg, "SimpleOutput", "RecQuality");
+	if (!quality)
+		return false;
+	if (strcmp(quality, "Lossless") == 0)
+		return true; // Fixed FFmpeg preset; the format and encoder controls don't apply.
+
+	const bool useStream = strcmp(quality, "Stream") == 0;
+	const char *format = config_get_string(cfg, "SimpleOutput", "RecFormat2");
+	const char *video = config_get_string(cfg, "SimpleOutput", useStream ? "StreamEncoder" : "RecEncoder");
+	const char *audio = config_get_string(cfg, "SimpleOutput", useStream ? "StreamAudioEncoder" : "RecAudioEncoder");
+	if (!format || !video || !audio)
+		return false;
+	const char *encoder = get_simple_output_encoder(video);
+	const char *codec = EncoderAvailable(encoder) ? obs_get_encoder_codec(encoder) : nullptr;
+	return codec && ContainerSupportsCodec(format, codec) && ContainerSupportsCodec(format, audio);
+}
+
 void BandicamRecorderWidget::ApplyVideoSettingsToConfig(QWidget *control)
 {
-	if (syncingUi || !main || !main->Config())
+	if (syncingUi || shuttingDown || !main || !main->Config())
 		return;
-	if (main->Active()) {
+
+	auto fail = [this](const char *message) {
 		LoadVideoPageFromConfig();
-		return;
-	}
+		ShowToast(QTStr(message), true);
+	};
+	auto busy = [this]() {
+		return main->Active() || obs_video_active() || main->streamingStarting ||
+		       (main->setupStreamingGuard.valid() &&
+			main->setupStreamingGuard.wait_for(std::chrono::seconds{0}) != std::future_status::ready);
+	};
+	if (busy())
+		return fail("Recorder.Video.Busy");
 
 	config_t *cfg = main->Config();
-	const bool advanced = astrcmpi(config_get_string(cfg, "Output", "Mode"), "Advanced") == 0;
 	const bool videoChanged = control == resolutionCombo || control == fpsCombo;
+	const bool outputChanged = control == formatCombo || control == qualityCombo || control == encoderCombo;
+	const bool advanced = astrcmpi(config_get_string(cfg, "Output", "Mode"), "Advanced") == 0;
+	if ((outputChanged && advanced) || (!videoChanged && !outputChanged && control != autoRemuxCheck))
+		return fail("Recorder.Video.Invalid");
+
+	// Stage only the edited keys. In particular, do not flatten custom FPS or
+	// advanced output settings when another control in the same page changes.
+	const char *section = outputChanged ? "SimpleOutput" : "Video";
+	struct Edit {
+		const char *key;
+		QByteArray value;
+		QByteArray previous{};
+	};
+	std::vector<Edit> edits;
 	if (control == autoRemuxCheck) {
-		config_set_bool(cfg, "Video", "AutoRemux", autoRemuxCheck->isChecked());
+		edits.push_back({"AutoRemux", autoRemuxCheck->isChecked() ? "true" : "false"});
 	} else {
-		auto *combo = static_cast<QComboBox *>(control);
-		const QString value = combo->currentData().toString();
+		const auto *combo = qobject_cast<QComboBox *>(control);
+		if (!combo || combo->currentIndex() < 0 || !combo->isEnabled())
+			return fail("Recorder.Video.Invalid");
+		const QByteArray value = combo->currentData().toString().toUtf8();
 		if (value.isEmpty())
-			return;
+			return fail("Recorder.Video.Invalid");
+
+		if (videoChanged) {
+			// ResetVideo silently substitutes defaults for malformed dimensions.
+			// Don't let changing FPS or output size rewrite a user's canvas.
+			for (const char *key : {"BaseCX", "BaseCY", "OutputCX", "OutputCY"}) {
+				const uint64_t size = config_get_uint(cfg, "Video", key);
+				if (size < 32 || size > 32768)
+					return fail("Recorder.Video.Invalid");
+			}
+		}
+
 		if (combo == resolutionCombo) {
-			const bool native = value == QStringLiteral("native");
-			const uint64_t width = native ? config_get_uint(cfg, "Video", "BaseCX")
-						      : (value == QStringLiteral("1920x1080") ? 1920 : 1280);
-			const uint64_t height = native ? config_get_uint(cfg, "Video", "BaseCY")
-						       : (value == QStringLiteral("1920x1080") ? 1080 : 720);
-			config_set_uint(cfg, "Video", "OutputCX", width);
-			config_set_uint(cfg, "Video", "OutputCY", height);
+			if (value != "native" && value != "1920x1080" && value != "1280x720")
+				return fail("Recorder.Video.Invalid");
+			const auto width = value == "native" ? config_get_uint(cfg, "Video", "BaseCX")
+							     : (value == "1920x1080" ? 1920 : 1280);
+			const auto height = value == "native" ? config_get_uint(cfg, "Video", "BaseCY")
+							      : (value == "1920x1080" ? 1080 : 720);
+			// Match libobs output alignment so the stored size equals the actual video.
+			edits.push_back({"OutputCX", QByteArray::number(static_cast<int>(width) & ~3)});
+			edits.push_back({"OutputCY", QByteArray::number(static_cast<int>(height) & ~1)});
 		} else if (combo == fpsCombo) {
-			config_set_uint(cfg, "Video", "FPSType", 0);
-			config_set_string(cfg, "Video", "FPSCommon", QT_TO_UTF8(value));
-		} else if (!advanced) {
-			const char *key = combo == formatCombo ? "RecFormat2"
-					  : combo == qualityCombo ? "RecQuality"
-								  : "RecEncoder";
-			config_set_string(cfg, "SimpleOutput", key, QT_TO_UTF8(value));
+			if (value != "60" && value != "30" && value != "24 NTSC")
+				return fail("Recorder.Video.Invalid");
+			edits.push_back({"FPSType", "0"});
+			edits.push_back({"FPSCommon", value});
+		} else if (combo == formatCombo) {
+			if (value != "hybrid_mp4" && value != "mkv" && value != "mp4" && value != "hybrid_mov")
+				return fail("Recorder.Video.Invalid");
+			edits.push_back({"RecFormat2", value});
+		} else if (combo == qualityCombo) {
+			if (value != "Small" && value != "HQ" && value != "Lossless" && value != "Stream")
+				return fail("Recorder.Video.Invalid");
+			edits.push_back({"RecQuality", value});
 		} else {
-			return;
+			edits.push_back({"RecEncoder", value});
 		}
 	}
 
-	config_save_safe(cfg, "tmp", nullptr);
-	if (videoChanged)
-		main->ResetVideo();
-	main->ResetOutputs();
-	main->UpdateIsRecordingPausable();
+	for (Edit &edit : edits) {
+		if (config_has_user_value(cfg, section, edit.key))
+			edit.previous = config_get_string(cfg, section, edit.key);
+		config_set_string(cfg, section, edit.key, edit.value.constData());
+	}
 
-	UpdateFooterStatus();
-	ShowToast(QStringLiteral("Настройки видео применены"));
+	// Follow OBS settings: reset video only for size/FPS; recreate the output
+	// only for Simple Output changes. Keep the known-good handler until commit.
+	const bool compatible = !outputChanged || CompatibleRecorderOutput(cfg);
+	std::unique_ptr<BasicOutputHandler> candidate;
+	int videoResult = OBS_VIDEO_SUCCESS;
+	if (videoChanged) {
+		videoResult = main->ResetVideo();
+	} else if (outputChanged && compatible) {
+		try {
+			candidate.reset(CreateSimpleOutputHandler(main));
+		} catch (const char *reason) {
+			blog(LOG_ERROR, "Recorder: output setup failed: %s", reason);
+		} catch (const std::exception &error) {
+			blog(LOG_ERROR, "Recorder: output setup failed: %s", error.what());
+		}
+	}
+
+	const bool applied = videoResult == OBS_VIDEO_SUCCESS && (!outputChanged || candidate) && !busy();
+	if (!applied || config_save_safe(cfg, "tmp", nullptr) != CONFIG_SUCCESS) {
+		for (const Edit &edit : edits) {
+			if (edit.previous.isNull())
+				config_remove_value(cfg, section, edit.key);
+			else
+				config_set_string(cfg, section, edit.key, edit.previous.constData());
+		}
+		// CURRENTLY_ACTIVE returns before libobs tears down the old video.
+		if (videoChanged && videoResult != OBS_VIDEO_CURRENTLY_ACTIVE && main->ResetVideo() != OBS_VIDEO_SUCCESS) {
+			blog(LOG_ERROR, "Recorder: failed to restore previous video settings");
+			return fail("Recorder.Video.Restart");
+		}
+		if (!compatible)
+			return fail("OutputWarnings.CodecIncompatible");
+		return fail(applied ? "Recorder.Video.SaveFailed" : "Recorder.Video.ApplyFailed");
+	}
+
+	if (candidate)
+		main->InstallOutputHandler(std::move(candidate));
+	LoadVideoPageFromConfig();
+	ShowToast(QTStr("Recorder.Video.Applied"));
 }
 
 void BandicamRecorderWidget::LoadGeneralPageFromConfig()

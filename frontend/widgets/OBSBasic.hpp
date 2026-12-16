@@ -698,6 +698,7 @@ private:
 	 * -------------------------------------
 	 */
 private:
+	void InstallOutputHandler(std::unique_ptr<BasicOutputHandler> handler);
 	std::unique_ptr<BasicOutputHandler> outputHandler;
 	std::optional<std::pair<uint32_t, uint32_t>> lastOutputResolution;
 

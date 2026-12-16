@@ -571,8 +571,12 @@ void OBSBasic::on_toggleStatusBar_toggled(bool visible)
 void OBSBasic::SetShowing(bool showing)
 {
 	if (!showing && isVisible()) {
-		config_set_string(App()->GetUserConfig(), "BasicWindow", "geometry",
-				  saveGeometry().toBase64().constData());
+		// Exiting while hidden in the tray skips the visible-window save in saveAll().
+		const QByteArray geometry =
+			(bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState())
+				? bandicamWidget->SavedStudioGeometry()
+				: saveGeometry();
+		config_set_string(App()->GetUserConfig(), "BasicWindow", "geometry", geometry.toBase64().constData());
 
 		/* hide all visible child dialogs */
 		visDlgPositions.clear();

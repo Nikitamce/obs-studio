@@ -670,7 +670,7 @@ bool OBSBasic::InitBasicConfigDefaults()
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "UseAdvanced", false);
 	config_set_default_string(activeConfiguration, "SimpleOutput", "Preset", "veryfast");
 	config_set_default_string(activeConfiguration, "SimpleOutput", "NVENCPreset2", "p5");
-	config_set_default_string(activeConfiguration, "SimpleOutput", "RecQuality", "Small");
+	config_set_default_string(activeConfiguration, "SimpleOutput", "RecQuality", "Stream");
 	config_set_default_bool(activeConfiguration, "SimpleOutput", "RecRB", false);
 	config_set_default_int(activeConfiguration, "SimpleOutput", "RecRBTime", 20);
 	config_set_default_int(activeConfiguration, "SimpleOutput", "RecRBSize", 512);
@@ -831,8 +831,17 @@ bool OBSBasic::InitBasicConfig()
 		} else if (currentProfile) {
 			ActivateProfile(currentProfile.value());
 		} else {
+			// Only seed a workspace on a genuinely new, isolated portable installation.
+			config_t *user = App()->GetUserConfig();
+			const bool newPortable = profiles.empty() && App()->IsPortableMode() &&
+						 !config_get_bool(user, "General", "FirstRun") &&
+						 !config_has_user_value(App()->GetAppConfig(), "General", "LastVersion") &&
+						 !config_has_user_value(user, "BandicamUI", "AlwaysStartBandicam") &&
+						 !config_has_user_value(user, "BandicamUI", "ViewMode");
 			const OBSProfile &newProfile = CreateProfile(currentProfileName);
 			ActivateProfile(newProfile);
+			if (bandicamWidget && newPortable)
+				config_set_string(user, "BandicamUI", "ViewMode", "bandicam");
 		}
 	} catch (const std::logic_error &) {
 		OBSErrorBox(NULL, "Failed to open basic.ini: %d", -1);
@@ -1052,9 +1061,8 @@ void OBSBasic::OBSInit()
 
 	previewEnabled = config_get_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled");
 
-	const bool startInBandicamMode =
-		!config_has_user_value(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam") ||
-		config_get_bool(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam");
+	const auto initialWorkspace = BandicamRecorderWidget::StartupMode();
+	const bool startInBandicamMode = bandicamWidget && initialWorkspace != BandicamRecorderWidget::ViewMode::Studio;
 	if (!startInBandicamMode) {
 		if (!previewEnabled && !IsPreviewProgramMode()) {
 			QMetaObject::invokeMethod(this, &OBSBasic::EnablePreviewDisplay, Qt::QueuedConnection,
@@ -1201,10 +1209,7 @@ void OBSBasic::OBSInit()
 		config_save_safe(App()->GetUserConfig(), "tmp", nullptr);
 	}
 
-	const bool startInBandicam =
-		!config_has_user_value(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam") ||
-		config_get_bool(App()->GetUserConfig(), "BandicamUI", "AlwaysStartBandicam");
-	if (!first_run && !has_last_version && !Active() && !startInBandicam) {
+	if (!first_run && !has_last_version && !Active() && !startInBandicamMode) {
 		QMetaObject::invokeMethod(this, &OBSBasic::on_autoConfigure_triggered, Qt::QueuedConnection);
 	}
 
@@ -1281,7 +1286,7 @@ void OBSBasic::OBSInit()
 
 	UpdatePreviewProgramIndicators();
 	if (bandicamWidget)
-		bandicamWidget->InitializeAfterOBSReady();
+		bandicamWidget->InitializeAfterOBSReady(initialWorkspace);
 	OnFirstLoad();
 
 	if (!hideWindowOnStart) {
@@ -1820,7 +1825,10 @@ void OBSBasic::saveAll()
 	config_set_int(App()->GetAppConfig(), "General", "LastVersion", LIBOBS_API_VER);
 	config_save_safe(App()->GetAppConfig(), "tmp", nullptr);
 
-	config_set_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled", previewEnabled);
+	const bool studioPreview = bandicamWidget && !bandicamWidget->IsStudioMode() && bandicamWidget->HasSavedStudioState()
+					   ? bandicamWidget->SavedStudioPreviewEnabled()
+					   : previewEnabled;
+	config_set_bool(App()->GetUserConfig(), "BasicWindow", "PreviewEnabled", studioPreview);
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "AlwaysOnTop", ui->actionAlwaysOnTop->isChecked());
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "SceneDuplicationMode", sceneDuplicationMode);
 	config_set_bool(App()->GetUserConfig(), "BasicWindow", "SwapScenesMode", swapScenesMode);
@@ -2091,8 +2099,8 @@ void OBSBasic::SetDisplayAffinity(QWindow *window)
 
 	bool hideFromCapture = config_get_bool(App()->GetUserConfig(), "BasicWindow", "HideOBSWindowsFromCapture");
 
-	// Don't hide projectors, those are designed to be visible / captured
-	if (window->property("isOBSProjectorWindow") == true) {
+	// Projectors are visible; the recorder frame manages its own capture exclusion.
+	if (window->property("isOBSProjectorWindow") == true || window->property("isOBSRecorderFrame") == true) {
 		return;
 	}
 
