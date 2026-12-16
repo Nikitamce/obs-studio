@@ -33,6 +33,7 @@ class QScreen;
 class QSpinBox;
 class QStackedWidget;
 class QTimer;
+class ScreenshotObj;
 
 class BandicamAudioMeter : public QWidget {
 	Q_OBJECT
@@ -91,6 +92,7 @@ public:
 public slots:
 	void OnRecordingStarted();
 	void OnRecordingStopped();
+	void OnRecordingFinished(const QString &path);
 	void OnRecordingPaused();
 	void OnRecordingUnpaused();
 	void OnScreenshotSaved(const QString &path);
@@ -130,7 +132,10 @@ private:
 	void LoadVideoPageFromConfig(bool forceRecordingInactive = false);
 	void ApplyVideoSettingsToConfig(QWidget *control);
 	void LoadGeneralPageFromConfig();
+	void TakeRecorderScreenshot();
+	void InvalidateRecordingsList();
 	void RefreshRecordingsList();
+	bool CanModifyRecording(const QString &path, const QByteArray &id);
 	void OpenSelectedRecording();
 	void RevealSelectedRecording();
 	void RenameSelectedRecording();
@@ -181,7 +186,9 @@ private:
 	int lastMicAudioState = -1;
 	int lastRecUiState = -1; // -1 = unknown, 0 = idle, 1 = recording, 2 = paused
 	bool lastRecPausable = false;
-	std::atomic<uint64_t> recordingsGeneration{0};
+	QObject *thumbnailBatch = nullptr;
+	QPointer<ScreenshotObj> requestedScreenshot;
+	bool recorderSession = false;
 	bool recordingsDirty = true;
 
 	// Region overlay & frame
@@ -257,6 +264,7 @@ private:
 	QPushButton *filterShotsBtn = nullptr;
 	QPushButton *filterAllBtn = nullptr;
 	QLabel *recordingsCountLabel = nullptr;
+	QCheckBox *includeOtherFiles = nullptr;
 	QListWidget *recordingsList = nullptr;
 	QLabel *recordingsEmptyLabel = nullptr;
 	QPushButton *recOpenBtn = nullptr;

@@ -18,6 +18,7 @@
 ******************************************************************************/
 
 #include "OBSBasic.hpp"
+#include "BandicamRecorderWidget.hpp"
 
 #include <components/UIValidation.hpp>
 #include <dialogs/OBSRemux.hpp>
@@ -233,6 +234,13 @@ void OBSBasic::RecordingStop(int code, QString last_error)
 			QString str = QTStr("Basic.StatusBar.RecordingSavedTo");
 			ShowStatusBarMessage(str.arg(QT_UTF8(path.c_str())));
 		}
+	}
+
+	// RecordingStopped is a UI state signal, not proof that a file was written.
+	if (bandicamWidget) {
+		const bool saved = code == OBS_OUTPUT_SUCCESS && outputHandler && !IsFFmpegOutputToURL();
+		bandicamWidget->OnRecordingFinished(saved ? QT_UTF8(outputHandler->lastRecordingPath.c_str())
+							  : QString());
 	}
 
 	OnEvent(OBS_FRONTEND_EVENT_RECORDING_STOPPED);

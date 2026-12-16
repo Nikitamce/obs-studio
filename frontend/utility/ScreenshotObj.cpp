@@ -325,22 +325,20 @@ static HRESULT SaveJxr(LPCWSTR path, uint8_t *pixels, uint32_t cx, uint32_t cy)
 		return hr;
 	}
 
-	encoder->Commit();
-	return S_OK;
+	return encoder->Commit();
 }
 #endif // #ifdef _WIN32
 
 void ScreenshotObj::muxFile()
 {
 	if (half_bytes.empty()) {
-		image.save(QT_UTF8(path.c_str()));
-		blog(LOG_INFO, "Saved screenshot to '%s'", path.c_str());
+		fileSaved = image.save(QT_UTF8(path.c_str()));
 	} else {
 #ifdef _WIN32
 		wchar_t *path_w = nullptr;
 		os_utf8_to_wcs_ptr(path.c_str(), 0, &path_w);
 		if (path_w) {
-			SaveJxr(path_w, half_bytes.data(), outputWidth, outputHeight);
+			fileSaved = SUCCEEDED(SaveJxr(path_w, half_bytes.data(), outputWidth, outputHeight));
 			bfree(path_w);
 		}
 #endif
@@ -354,8 +352,11 @@ void ScreenshotObj::onFinished()
 	}
 
 	if (outputWidth > 0 && outputHeight > 0) {
-		if (options.outputToFile) {
+		if (fileSaved) {
+			blog(LOG_INFO, "Saved screenshot to '%s'", path.c_str());
 			emit imageSaved(path);
+		} else if (options.outputToFile) {
+			blog(LOG_WARNING, "Failed to save screenshot to '%s'", path.c_str());
 		}
 
 		emit imageReady(image.copy());

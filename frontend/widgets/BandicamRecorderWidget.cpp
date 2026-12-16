@@ -8,7 +8,9 @@
 #include "OBSApp.hpp"
 #include "ui_OBSBasic.h"
 
+#include <dialogs/OBSRemux.hpp>
 #include <properties-view.hpp>
+#include <utility/ScreenshotObj.hpp>
 #include <qt-wrappers.hpp>
 #include <utility/platform.hpp>
 
@@ -16,9 +18,12 @@
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QByteArrayList>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCryptographicHash>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -29,6 +34,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -43,10 +49,12 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPersistentModelIndex>
 #include <QPixmap>
+#include <QPixmapCache>
 #include <QProcess>
+#include <QPromise>
 #include <QPushButton>
-#include <QRunnable>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -296,6 +304,49 @@ QIcon MakeVectorIcon(IconKind kind, const QColor &color = QColor("#e6eaf2"), int
 	}
 
 	return QIcon(pm);
+}
+
+// Keep a bounded, local history of completed outputs. A replacement at the same path
+// is not automatically owned. Store fingerprints, not names of private recordings.
+QByteArray MediaFingerprint(const QFileInfo &info)
+{
+	if (!info.isFile() || info.isSymLink() || info.size() <= 0) {
+		return {};
+	}
+	const QString path = info.canonicalFilePath();
+	if (path.isEmpty()) {
+		return {};
+	}
+
+	const QDateTime created = info.birthTime();
+	const QByteArray key = path.toUtf8() + '\0' + QByteArray::number(info.size()) + ':' +
+			       QByteArray::number(created.isValid() ? created.toMSecsSinceEpoch() : -1) + ':' +
+			       QByteArray::number(info.lastModified().toMSecsSinceEpoch());
+	return QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex();
+}
+
+QByteArrayList ReadMediaIndex()
+{
+	const char *ids = config_get_string(App()->GetUserConfig(), kConfigSection, "MediaIdsV1");
+	return ids && *ids ? QByteArray(ids).split(',') : QByteArrayList{};
+}
+
+void UpdateMediaIndex(const QByteArray &added, const QByteArray &removed = {})
+{
+	QByteArrayList ids = ReadMediaIndex();
+	ids.removeAll(removed);
+	if (!added.isEmpty()) {
+		ids.removeAll(added);
+		ids.prepend(added);
+	}
+	while (ids.size() > 256) {
+		ids.removeLast();
+	}
+	config_t *cfg = App()->GetUserConfig();
+	config_set_string(cfg, kConfigSection, "MediaIdsV1", ids.join(',').constData());
+	if (config_save_safe(cfg, "tmp", nullptr) != CONFIG_SUCCESS) {
+		blog(LOG_WARNING, "[Bandicam] Could not persist media history");
+	}
 }
 
 QThreadPool &BandicamThumbnailPool()
@@ -705,8 +756,13 @@ void BandicamRecorderWidget::PrepareShutdown()
 		regionFrame = nullptr;
 	}
 
+	// Only value data and a promise can outlive the UI, never the widget or its model.
+	delete thumbnailBatch;
+	thumbnailBatch = nullptr;
 	BandicamThumbnailPool().clear();
-	BandicamThumbnailPool().waitForDone();
+	if (!BandicamThumbnailPool().waitForDone(80)) {
+		blog(LOG_DEBUG, "[Bandicam] Detached slow thumbnail jobs from the recorder");
+	}
 }
 
 void BandicamRecorderWidget::BuildUi()
@@ -891,7 +947,7 @@ QWidget *BandicamRecorderWidget::BuildTopBar()
 	connect(screenshotBtn, &QPushButton::clicked, this, [this]() {
 		if (!EnsureCaptureSourceBeforeRecording())
 			return;
-		main->Screenshot();
+		TakeRecorderScreenshot();
 	});
 	recordingRow->addWidget(screenshotBtn);
 
@@ -1324,6 +1380,10 @@ QWidget *BandicamRecorderWidget::BuildRecordingsPage()
 
 	layout->addLayout(topRow);
 
+	includeOtherFiles = new QCheckBox(QStringLiteral("Показать и другие файлы папки (только просмотр)"), page);
+	connect(includeOtherFiles, &QCheckBox::toggled, this, &BandicamRecorderWidget::RefreshRecordingsList);
+	layout->addWidget(includeOtherFiles);
+
 	recordingsList = new QListWidget(page);
 	recordingsList->setViewMode(QListView::IconMode);
 	recordingsList->setFlow(QListView::LeftToRight);
@@ -1355,17 +1415,16 @@ QWidget *BandicamRecorderWidget::BuildRecordingsPage()
 	recDeleteBtn = new QPushButton(QStringLiteral("Удалить"), page);
 	recDeleteBtn->setObjectName(QStringLiteral("dangerBtn"));
 
-	auto setActionsEnabled = [this](bool enabled) {
-		recOpenBtn->setEnabled(enabled);
-		recRevealBtn->setEnabled(enabled);
-		recRenameBtn->setEnabled(enabled);
-		recCopyPathBtn->setEnabled(enabled);
-		recDeleteBtn->setEnabled(enabled);
+	auto updateActions = [this](QListWidgetItem *item) {
+		const bool owned = item && !item->data(Qt::UserRole + 1).toByteArray().isEmpty();
+		recOpenBtn->setEnabled(item != nullptr);
+		recRevealBtn->setEnabled(item != nullptr);
+		recRenameBtn->setEnabled(owned);
+		recCopyPathBtn->setEnabled(item != nullptr);
+		recDeleteBtn->setEnabled(owned);
 	};
-	setActionsEnabled(false);
-
-	connect(recordingsList, &QListWidget::currentItemChanged, this,
-		[setActionsEnabled](QListWidgetItem *curr, QListWidgetItem *) { setActionsEnabled(curr != nullptr); });
+	updateActions(nullptr);
+	connect(recordingsList, &QListWidget::currentItemChanged, this, updateActions);
 	connect(recordingsList, &QListWidget::itemActivated, this,
 		[this](QListWidgetItem *) { OpenSelectedRecording(); });
 	connect(recOpenBtn, &QPushButton::clicked, this, &BandicamRecorderWidget::OpenSelectedRecording);
@@ -2620,6 +2679,7 @@ void BandicamRecorderWidget::RefreshActiveSourceInfo()
 
 void BandicamRecorderWidget::OnRecordingStarted()
 {
+	recorderSession = !IsStudioMode();
 	recordingElapsedMs = 0;
 	recordingClock.start();
 	autoStopTriggered = false;
@@ -2654,15 +2714,23 @@ void BandicamRecorderWidget::OnRecordingStopped()
 	UpdateRecordingUi(true);
 	LoadVideoPageFromConfig(true);
 	diskSpaceClock.invalidate();
-	if (pageStack && pageStack->currentIndex() == 2 && currentViewMode == ViewMode::Bandicam)
-		RefreshRecordingsList();
-	else
-		recordingsDirty = true;
+}
 
-	if (main->outputHandler && !main->outputHandler->lastRecordingPath.empty()) {
-		const QFileInfo fi(QString::fromUtf8(main->outputHandler->lastRecordingPath.c_str()));
-		ShowToast(QStringLiteral("Сохранено: %1").arg(fi.fileName()));
+void BandicamRecorderWidget::OnRecordingFinished(const QString &path)
+{
+	const bool fromRecorder = recorderSession;
+	recorderSession = false;
+	if (shuttingDown) {
+		return;
 	}
+
+	const QFileInfo info(path);
+	const QByteArray id = fromRecorder && !path.isEmpty() ? MediaFingerprint(info) : QByteArray{};
+	if (!id.isEmpty()) {
+		UpdateMediaIndex(id);
+		ShowToast(QStringLiteral("Сохранено: %1").arg(info.fileName()));
+	}
+	InvalidateRecordingsList();
 }
 
 void BandicamRecorderWidget::OnRecordingPaused()
@@ -2680,10 +2748,34 @@ void BandicamRecorderWidget::OnRecordingUnpaused()
 	UpdateRecordingUi();
 }
 
+void BandicamRecorderWidget::TakeRecorderScreenshot()
+{
+	if (shuttingDown || main->screenshotData) {
+		return;
+	}
+
+	main->Screenshot();
+	requestedScreenshot = main->screenshotData;
+}
+
 void BandicamRecorderWidget::OnScreenshotSaved(const QString &path)
 {
-	const QFileInfo fi(path);
-	ShowToast(QStringLiteral("Скриншот: %1").arg(fi.fileName()));
+	if (shuttingDown) {
+		return;
+	}
+
+	const QFileInfo info(path);
+	const QByteArray id = MediaFingerprint(info);
+	if (requestedScreenshot && requestedScreenshot == main->screenshotData && !id.isEmpty()) {
+		UpdateMediaIndex(id);
+		ShowToast(QStringLiteral("Скриншот: %1").arg(info.fileName()));
+	}
+	requestedScreenshot.clear();
+	InvalidateRecordingsList();
+}
+
+void BandicamRecorderWidget::InvalidateRecordingsList()
+{
 	if (pageStack && pageStack->currentIndex() == 2 && currentViewMode == ViewMode::Bandicam)
 		RefreshRecordingsList();
 	else
@@ -2939,6 +3031,7 @@ void BandicamRecorderWidget::RefreshAfterSettingsChanged()
 	SyncAudioControls();
 	RefreshActiveSourceInfo();
 	UpdateFooterStatus();
+	InvalidateRecordingsList();
 }
 
 QString BandicamRecorderWidget::ResolveOutputDirectory() const
@@ -2953,9 +3046,9 @@ void BandicamRecorderWidget::RefreshRecordingsList()
 	if (!recordingsList || shuttingDown)
 		return;
 
-	++recordingsGeneration;
 	recordingsDirty = false;
-	const uint64_t gen = recordingsGeneration;
+	delete thumbnailBatch;
+	thumbnailBatch = new QObject(this);
 	BandicamThumbnailPool().clear();
 	recordingsList->clear();
 	recOpenBtn->setEnabled(false);
@@ -2984,8 +3077,8 @@ void BandicamRecorderWidget::RefreshRecordingsList()
 	const QStringList videoFilters = {QStringLiteral("*.mp4"), QStringLiteral("*.mkv"),  QStringLiteral("*.mov"),
 					  QStringLiteral("*.m4v"), QStringLiteral("*.ts"),   QStringLiteral("*.flv"),
 					  QStringLiteral("*.avi"), QStringLiteral("*.webm"), QStringLiteral("*.wmv")};
-	const QStringList imageFilters = {QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
-					  QStringLiteral("*.bmp"), QStringLiteral("*.webp")};
+	const QStringList imageFilters = {QStringLiteral("*.png"), QStringLiteral("*.jpg"),  QStringLiteral("*.jpeg"),
+					  QStringLiteral("*.bmp"), QStringLiteral("*.webp"), QStringLiteral("*.jxr")};
 
 	QStringList filters;
 	if (recordingsFilterMode == 0)
@@ -2995,58 +3088,87 @@ void BandicamRecorderWidget::RefreshRecordingsList()
 	else
 		filters = videoFilters + imageFilters;
 
-	const QFileInfoList files = dir.entryInfoList(filters, QDir::Files | QDir::Readable, QDir::Time);
+	const QByteArrayList ids = ReadMediaIndex();
+	const bool showOthers = includeOtherFiles->isChecked();
+	const QFileInfoList files =
+		!showOthers && ids.isEmpty()
+			? QFileInfoList{}
+			: dir.entryInfoList(filters, QDir::Files | QDir::Readable | QDir::NoSymLinks, QDir::Time);
 	int added = 0;
 	for (const QFileInfo &info : files) {
 		if (added >= 60)
 			break;
+		const QByteArray id = MediaFingerprint(info);
+		const bool owned = !id.isEmpty() && ids.contains(id);
+		if (!owned && !showOthers) {
+			continue;
+		}
+
 		const QString ext = info.suffix().toLower();
 		const bool isImg = (ext == QStringLiteral("png") || ext == QStringLiteral("jpg") ||
 				    ext == QStringLiteral("jpeg") || ext == QStringLiteral("bmp") ||
-				    ext == QStringLiteral("webp"));
+				    ext == QStringLiteral("webp") || ext == QStringLiteral("jxr"));
 		const QString sizeStr = FormatBytesCompact(static_cast<uint64_t>(std::max<qint64>(0, info.size())));
 
+		const QString title = owned ? info.fileName() : QStringLiteral("🔒 %1").arg(info.fileName());
 		auto *item = new QListWidgetItem(
 			QStringLiteral("%1\n%2 • %3")
-				.arg(info.fileName(), info.lastModified().toString(QStringLiteral("dd.MM HH:mm")),
-				     sizeStr),
+				.arg(title, info.lastModified().toString(QStringLiteral("dd.MM HH:mm")), sizeStr),
 			recordingsList);
 		item->setIcon(QIcon(QPixmap::fromImage(CreateMediaPlaceholder(ext, isImg))));
 		item->setData(Qt::UserRole, info.absoluteFilePath());
-		item->setToolTip(info.absoluteFilePath());
+		if (owned) {
+			item->setData(Qt::UserRole + 1, id);
+		}
+		item->setToolTip(owned ? info.absoluteFilePath()
+				       : QStringLiteral("Только просмотр\n%1").arg(info.absoluteFilePath()));
 		item->setTextAlignment(Qt::AlignHCenter);
 		item->setSizeHint(QSize(176, 138));
 
-		auto listGuard = std::make_shared<QPointer<QListWidget>>(recordingsList);
-		const QString filePath = info.absoluteFilePath();
-		BandicamThumbnailPool().start(
-			QRunnable::create([this, listGuard, filePath, isImg, gen]() {
-				if (gen != recordingsGeneration)
-					return;
-				QImage thumb = LoadMediaThumbnail(filePath, isImg);
-				if (thumb.isNull() || gen != recordingsGeneration)
-					return;
-				QMetaObject::invokeMethod(
-					this,
-					[this, listGuard, filePath, thumb, gen]() {
-						if (shuttingDown || gen != recordingsGeneration || listGuard->isNull())
-							return;
-						QListWidget *target = listGuard->data();
-						for (int row = 0; row < target->count(); ++row) {
-							QListWidgetItem *cur = target->item(row);
-							if (cur && cur->data(Qt::UserRole).toString() == filePath) {
-								cur->setIcon(QIcon(QPixmap::fromImage(thumb)));
-								break;
-							}
-						}
-					},
-					Qt::QueuedConnection);
-			}));
 		++added;
+		if (id.isEmpty()) {
+			continue;
+		}
+
+		const QString cacheKey = QStringLiteral("bandicam/") + QString::fromLatin1(id);
+		QPixmap cached;
+		if (QPixmapCache::find(cacheKey, &cached)) {
+			item->setIcon(QIcon(cached));
+			continue;
+		}
+
+		// Deleting a batch cancels queued work and removes its GUI callbacks. Running
+		// shell providers may return late, so workers must only own value data.
+		const QPersistentModelIndex index = recordingsList->indexFromItem(item);
+		auto *watcher = new QFutureWatcher<QImage>(thumbnailBatch);
+		auto promise = std::make_shared<QPromise<QImage>>();
+		promise->start();
+		watcher->setFuture(promise->future());
+		connect(thumbnailBatch, &QObject::destroyed, watcher, [watcher]() { watcher->cancel(); });
+		connect(watcher, &QFutureWatcher<QImage>::finished, watcher, [this, watcher, index, cacheKey]() {
+			watcher->deleteLater();
+			if (!index.isValid() || watcher->isCanceled() || !watcher->future().resultCount()) {
+				return;
+			}
+			const QPixmap pixmap = QPixmap::fromImage(watcher->result());
+			QPixmapCache::insert(cacheKey, pixmap);
+			recordingsList->model()->setData(index, QIcon(pixmap), Qt::DecorationRole);
+		});
+		BandicamThumbnailPool().start([promise, filePath = info.absoluteFilePath(), isImg]() {
+			if (!promise->isCanceled()) {
+				const QImage thumb = LoadMediaThumbnail(filePath, isImg);
+				if (!thumb.isNull() && !promise->isCanceled()) {
+					promise->addResult(thumb);
+				}
+			}
+			promise->finish();
+		});
 	}
 
 	recordingsCountLabel->setText(QStringLiteral("%1 файл(ов)").arg(added));
-	recordingsEmptyLabel->setText(added == 0 ? QStringLiteral("В папке пока нет файлов выбранного типа.") : QString());
+	recordingsEmptyLabel->setText(
+		showOthers ? QStringLiteral("В папке пока нет файлов выбранного типа.")
+			   : QStringLiteral("Нет записей этого типа. Другие файлы можно открыть для просмотра."));
 	recordingsEmptyLabel->setVisible(added == 0);
 }
 
@@ -3075,25 +3197,56 @@ void BandicamRecorderWidget::RevealSelectedRecording()
 #endif
 }
 
+bool BandicamRecorderWidget::CanModifyRecording(const QString &path, const QByteArray &id)
+{
+	if (shuttingDown || !main || id.isEmpty()) {
+		return false;
+	}
+
+	// Includes hidden auto-remux dialogs and the interval before the worker starts.
+	for (const auto *dialog : main->findChildren<OBSRemux *>()) {
+		if (dialog->IsRemuxing()) {
+			ShowToast(QStringLiteral("Дождитесь завершения ремультиплексирования"), true);
+			return false;
+		}
+	}
+	if (recorderSession || main->RecordingActive() || main->screenshotData) {
+		ShowToast(QStringLiteral("Дождитесь окончания записи или сохранения снимка"), true);
+		return false;
+	}
+
+	const QString dir = ResolveOutputDirectory();
+	const QString root = dir.isEmpty() ? QString() : QDir(dir).canonicalPath();
+	const QFileInfo info(path);
+	if (root.isEmpty() || info.dir().canonicalPath() != root || !ReadMediaIndex().contains(id) ||
+	    MediaFingerprint(info) != id) {
+		ShowToast(QStringLiteral("Файл или папка изменились. Обновите список."), true);
+		return false;
+	}
+	return true;
+}
+
 void BandicamRecorderWidget::RenameSelectedRecording()
 {
-	if (main->RecordingActive())
-		return;
-
 	QListWidgetItem *item = recordingsList ? recordingsList->currentItem() : nullptr;
 	if (!item)
 		return;
 	const QString oldPath = item->data(Qt::UserRole).toString();
-	const QFileInfo fi(oldPath);
-	if (!fi.exists())
+	const QByteArray id = item->data(Qt::UserRole + 1).toByteArray();
+	if (!CanModifyRecording(oldPath, id)) {
 		return;
+	}
+
+	const QFileInfo fi(oldPath);
+	const QPointer<BandicamRecorderWidget> guard(this);
 
 	bool ok = false;
 	const QString newBase = QInputDialog::getText(this, QStringLiteral("Переименовать файл"),
 						      QStringLiteral("Новое имя (без расширения):"), QLineEdit::Normal,
 						      fi.completeBaseName(), &ok);
-	if (!ok || main->RecordingActive())
+	if (!ok || !guard || !CanModifyRecording(oldPath, id)) {
 		return;
+	}
 	const QString name = newBase.trimmed();
 	if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..") ||
 	    name.contains(QLatin1Char('/')) || name.contains(QLatin1Char('\\')) || name.contains(QLatin1Char(':'))) {
@@ -3105,6 +3258,7 @@ void BandicamRecorderWidget::RenameSelectedRecording()
 
 	const QString newPath = QDir(fi.absolutePath()).filePath(name + QLatin1Char('.') + fi.suffix());
 	if (QFile::rename(oldPath, newPath)) {
+		UpdateMediaIndex(MediaFingerprint(QFileInfo(newPath)), id);
 		RefreshRecordingsList();
 		ShowToast(QStringLiteral("Файл переименован"));
 	} else {
@@ -3114,25 +3268,28 @@ void BandicamRecorderWidget::RenameSelectedRecording()
 
 void BandicamRecorderWidget::DeleteSelectedRecording()
 {
-	if (main->RecordingActive())
-		return;
-
 	QListWidgetItem *item = recordingsList ? recordingsList->currentItem() : nullptr;
 	if (!item)
 		return;
 	const QString path = item->data(Qt::UserRole).toString();
-	const QFileInfo fi(path);
-	if (!fi.exists())
+	const QByteArray id = item->data(Qt::UserRole + 1).toByteArray();
+	if (!CanModifyRecording(path, id)) {
 		return;
+	}
+
+	const QFileInfo fi(path);
+	const QPointer<BandicamRecorderWidget> guard(this);
 
 	const auto res = QMessageBox::question(
 		this, QStringLiteral("Удалить файл"),
 		QStringLiteral("Переместить «%1» в корзину?").arg(fi.fileName()),
 		QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-	if (res != QMessageBox::Yes || main->RecordingActive())
+	if (res != QMessageBox::Yes || !guard || !CanModifyRecording(path, id)) {
 		return;
+	}
 
 	if (QFile::moveToTrash(path)) {
+		UpdateMediaIndex({}, id);
 		RefreshRecordingsList();
 		UpdateFooterStatus();
 		ShowToast(QStringLiteral("Файл удалён"));

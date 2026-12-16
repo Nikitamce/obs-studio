@@ -70,6 +70,7 @@ private:
 	uint32_t outputWidth = 0;
 	uint32_t outputHeight = 0;
 
+	bool fileSaved = false; // Written by muxFile(), read after join() in onFinished().
 	std::thread thread;
 
 signals:

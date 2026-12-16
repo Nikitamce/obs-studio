@@ -91,6 +91,7 @@ OBSRemux::OBSRemux(const char *path, QWidget *parent, bool autoRemux_)
 	connect(worker.data(), &RemuxWorker::updateProgress, this, &OBSRemux::updateProgress);
 	connect(&remuxer, &QThread::finished, worker.data(), &QObject::deleteLater);
 	connect(worker.data(), &RemuxWorker::remuxFinished, this, &OBSRemux::remuxFinished);
+	connect(this, &OBSRemux::remux, this, [this]() { ++pendingJobs; });
 	connect(this, &OBSRemux::remux, worker.data(), &RemuxWorker::remux);
 
 	connect(queueModel.data(), &RemuxQueueModel::rowsInserted, this, &OBSRemux::rowCountChanged);
@@ -294,6 +295,7 @@ void OBSRemux::remuxFinished(bool success)
 	ui->buttonBox->button(QDialogButtonBox::Ok)->setEnabled(true);
 
 	queueModel->finishEntry(success);
+	--pendingJobs;
 
 	if (autoRemux && autoRemuxFile != "") {
 		QTimer::singleShot(3000, this, &OBSRemux::close);

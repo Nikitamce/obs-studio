@@ -39,6 +39,7 @@ class OBSRemux : public QDialog {
 	virtual void closeEvent(QCloseEvent *event) override;
 	virtual void reject() override;
 
+	int pendingJobs = 0; // GUI thread only, includes dispatch to the worker.
 	bool autoRemux;
 	QString autoRemuxFile;
 
@@ -48,6 +49,7 @@ public:
 
 	using job_t = std::shared_ptr<struct media_remux_job>;
 
+	bool IsRemuxing() const { return pendingJobs > 0; }
 	void AutoRemux(QString inFile, QString outFile);
 
 protected:
