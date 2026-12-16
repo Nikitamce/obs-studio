@@ -2720,8 +2720,8 @@ void BandicamRecorderWidget::OnRecordingStarted()
 			main->showMinimized();
 	}
 
-	UpdateRecordingUi(true);
-	LoadVideoPageFromConfig(true);
+	UpdateRecordingUi();
+	LoadVideoPageFromConfig();
 }
 
 void BandicamRecorderWidget::OnRecordingStopped()
